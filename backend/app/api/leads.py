@@ -4,11 +4,12 @@ API endpoints for lead management
 import asyncio
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, delete
 from loguru import logger
 
 from app.core.database import get_db
@@ -22,6 +23,7 @@ from app.schemas.lead import (
     LeadEnvelope,
     LeadListEnvelope,
     LeadContactUpdate,
+    CampaignStatus,
 )
 from app.schemas.user import CurrentUser
 from app.api.deps.auth_deps import get_current_user
@@ -30,7 +32,7 @@ from app.agents.prompt_builder_agent import PromptBuilderAgent
 from app.agents.lead_discovery_agent import LeadDiscoveryAgent
 from app.agents.lead_enrichment_agent import LeadEnrichmentAgent
 from app.messages.leads import InfoMessage, ErrorMessage
-from app.models.lead import LeadDB
+from app.models.lead import LeadDB, CampaignDB, CampaignEmailDB, CampaignAttachmentDB
 from app.services.campaign_service import get_lead_campaign_history
 
 router = APIRouter()
@@ -509,21 +511,62 @@ async def update_lead(
 @router.delete("/{lead_id}")
 async def delete_lead(lead_id: str, current_user: CurrentUser = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """
-    Delete a lead
+    Delete a lead together with its campaign emails (and their email-specific
+    attachments). Campaign stat counters are stored on the campaign, so totals
+    already sent/opened are unaffected.
+
+    Refused with 409 while the lead still has unsent emails in a running
+    campaign — pause the campaign first, same as deleting a campaign.
     """
     try:
-        lead_uuid = uuid.UUID(lead_id)
+        try:
+            lead_uuid = uuid.UUID(lead_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Lead not found")
+
         result = await db.execute(select(LeadDB).where(LeadDB.id == lead_uuid))
         db_lead = result.scalars().first()
         _ensure_lead_owner(db_lead, current_user.id)
+
+        pending_running = await db.scalar(
+            select(func.count(CampaignEmailDB.id))
+            .join(CampaignDB, CampaignDB.id == CampaignEmailDB.campaign_id)
+            .where(
+                CampaignEmailDB.lead_id == lead_uuid,
+                CampaignEmailDB.sent_at.is_(None),
+                CampaignDB.status == CampaignStatus.RUNNING,
+            )
+        )
+        if pending_running:
+            raise HTTPException(status_code=409, detail=ErrorMessage.lead_in_running_campaign)
+
+        email_ids = select(CampaignEmailDB.id).where(CampaignEmailDB.lead_id == lead_uuid)
+
+        # Email-specific attachments: remove files from disk, then the rows
+        att_result = await db.execute(
+            select(CampaignAttachmentDB).where(CampaignAttachmentDB.email_id.in_(email_ids))
+        )
+        attachment_paths = [a.stored_path for a in att_result.scalars().all()]
+        await db.execute(
+            delete(CampaignAttachmentDB).where(CampaignAttachmentDB.email_id.in_(email_ids))
+        )
+        await db.execute(delete(CampaignEmailDB).where(CampaignEmailDB.lead_id == lead_uuid))
         await db.delete(db_lead)
         await db.commit()
-        
+
+        for path in attachment_paths:
+            try:
+                Path(path).unlink(missing_ok=True)
+            except Exception as e:
+                logger.warning(f"Could not delete attachment file {path}: {e}")
+
+        logger.info(f"Deleted lead {lead_id} for user {current_user.id}")
         return {"success": True, "message": InfoMessage.lead_deleted, "data": None}
-        
+
     except HTTPException:
         raise
     except Exception as e:
+        await db.rollback()
         logger.error(f"Error deleting lead {lead_id}: {e}")
         raise HTTPException(status_code=500, detail=ErrorMessage.server_error)
 

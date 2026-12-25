@@ -2,6 +2,9 @@ class ErrorMessage:
     server_error = "Something went wrong"
     max_leads_enrich_batch = "Maximum 10 leads can be enriched at once"
     lead_not_found = "Lead not found"
+    lead_in_running_campaign = (
+        "This lead has unsent emails in a running campaign. Pause the campaign before deleting the lead."
+    )
 
 
 class InfoMessage:

@@ -251,6 +251,8 @@ Each company must follow this exact shape:
 Rules:
 - Missing or unknown values must be null
 - Keys must match exactly
+- "employee_count" must be a single integer (or null) — never a range or object;
+  if only a range is known (e.g. 51-200), use the lower bound
 - No additional fields
 - Output must be valid JSON
 - "phone" / "email" / "address" should only be filled in if publicly listed —

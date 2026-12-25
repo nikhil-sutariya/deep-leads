@@ -88,9 +88,17 @@ def campaign_email_db_to_schema(
     )
 
 
-def tracking_pixel_url(tracking_id: str) -> str:
+def tracking_pixel_url(tracking_id: str) -> Optional[str]:
+    """Open-tracking pixel URL, but only when a real public HTTPS base is set.
+
+    A hidden 1x1 image pointing at localhost/HTTP is a strong spam signal, so we
+    skip the pixel entirely unless API_BASE_URL is a real https:// host.
+    """
     settings = get_settings()
-    return f"{settings.api_base_url.rstrip('/')}/track/open/{tracking_id}"
+    base = (settings.api_base_url or "").rstrip("/")
+    if not base.startswith("https://") or "localhost" in base or "127.0.0.1" in base:
+        return None
+    return f"{base}/track/open/{tracking_id}"
 
 
 async def send_single_campaign_email(

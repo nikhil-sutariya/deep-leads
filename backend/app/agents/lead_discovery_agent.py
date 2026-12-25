@@ -234,7 +234,20 @@ class LeadDiscoveryAgent:
 
         # --- 3) Clean employee_count ---
         emp = raw.get("employee_count")
-        if isinstance(emp, str):
+        # LLM sometimes returns a range object: {"min": 51, "max": 200}
+        if isinstance(emp, dict):
+            emp = next(
+                (emp.get(k) for k in ("min", "low", "from", "value", "max") if emp.get(k) is not None),
+                None,
+            )
+        elif isinstance(emp, (list, tuple)):
+            emp = next((v for v in emp if v is not None), None)
+        if isinstance(emp, bool):
+            emp = None
+        elif isinstance(emp, float):
+            emp = int(emp)
+        elif isinstance(emp, str):
+            emp = emp.replace(",", "")
             # "4-9"
             match = re.match(r"(\d+)", emp)
             if match:
@@ -244,7 +257,7 @@ class LeadDiscoveryAgent:
                 match = re.findall(r"\d+", emp)
                 emp = int(match[0]) if match else None
 
-        cleaned["employee_count"] = emp
+        cleaned["employee_count"] = emp if isinstance(emp, int) else None
 
         # --- 4) Clean funding_stage ---
         stage = raw.get("funding_stage", "")

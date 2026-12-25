@@ -66,6 +66,7 @@ export default function LeadDetailPage() {
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editForm, setEditForm] = useState<LeadContactUpdate>({});
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     api.get<ApiEnvelope<{ lead: Lead }>>(`/leads/${params.id}`)
@@ -141,6 +142,25 @@ export default function LeadDetailPage() {
       setEnrichMsg("Enrichment failed. Please try again.");
     } finally {
       setEnriching(false);
+    }
+  }
+
+  async function handleDelete() {
+    if (!lead) return;
+    const historyNote =
+      campaignHistory.length > 0
+        ? `\n\nIts ${campaignHistory.length} campaign email${campaignHistory.length === 1 ? "" : "s"} will also be removed (campaign totals stay the same).`
+        : "";
+    if (!window.confirm(`Delete lead "${lead.company_info.name}"? This cannot be undone.${historyNote}`)) return;
+    setDeleting(true);
+    setEnrichMsg("");
+    try {
+      await api.delete(`/leads/${params.id}`);
+      router.push("/leads");
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      setEnrichMsg(typeof detail === "string" ? detail : "Failed to delete lead. Please try again.");
+      setDeleting(false);
     }
   }
 
@@ -227,6 +247,23 @@ export default function LeadDetailPage() {
                   Enrich Lead
                 </>
               )}
+            </button>
+          )}
+          {!editing && (
+            <button
+              onClick={handleDelete}
+              disabled={deleting || enriching}
+              title="Delete lead"
+              className="cursor-pointer flex items-center gap-2 border border-red-500/40 text-red-400 hover:bg-red-500/10 hover:text-red-300 disabled:opacity-60 disabled:cursor-not-allowed text-sm font-medium px-4 py-2 rounded-lg transition"
+            >
+              {deleting ? (
+                <div className="w-4 h-4 border-2 border-red-400/30 border-t-red-400 rounded-full animate-spin" />
+              ) : (
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                </svg>
+              )}
+              {deleting ? "Deleting…" : "Delete"}
             </button>
           )}
         </div>

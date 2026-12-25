@@ -1,11 +1,41 @@
 """
 Pydantic schemas for API requests and responses
 """
-from pydantic import BaseModel, EmailStr, HttpUrl, Field, field_validator
+from pydantic import BaseModel, EmailStr, HttpUrl, Field, TypeAdapter, ValidationError, field_validator
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 from enum import Enum
 import uuid
+
+_HTTP_URL = TypeAdapter(HttpUrl)
+
+def _coerce_url(value: Any) -> Optional[str]:
+    """Normalize AI/manually-sourced URLs before HttpUrl validation.
+
+    Adds a missing scheme ("astron.ai" -> "https://astron.ai") and turns
+    empty/unusable values into None so one messy field can't reject a record.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return value  # already an HttpUrl / Url object
+    v = value.strip()
+    if not v or any(c.isspace() for c in v) or v.lower() in {"null", "none", "n/a", "na", "unknown", "-"}:
+        return None
+    if v.startswith("//"):
+        v = "https:" + v
+    elif not v.lower().startswith(("http://", "https://")):
+        v = "https://" + v
+    host = v.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+    if "." not in host.strip(".") or host.endswith("."):
+        return None  # no real host
+    v = v.rstrip("/")
+    try:
+        _HTTP_URL.validate_python(v)
+    except ValidationError:
+        return None
+    return v
+
 
 class FundingStage(str, Enum):
     """Funding stages"""
@@ -110,6 +140,11 @@ class CompanyInfo(BaseModel):
     # Capabilities (tech stack, products, services, specialisations)
     tech_stack: Optional[List[str]] = None
 
+    @field_validator("website", mode="before")
+    @classmethod
+    def _normalize_website(cls, v: Any) -> Optional[str]:
+        return _coerce_url(v)
+
 
 class ContactInfo(BaseModel):
     """Contact information for decision makers"""
@@ -118,6 +153,11 @@ class ContactInfo(BaseModel):
     email: Optional[str] = None
     linkedin_url: Optional[HttpUrl] = None
     phone: Optional[str] = None
+
+    @field_validator("linkedin_url", mode="before")
+    @classmethod
+    def _normalize_linkedin(cls, v: Any) -> Optional[str]:
+        return _coerce_url(v)
 
 
 class LeadEnrichmentData(BaseModel):

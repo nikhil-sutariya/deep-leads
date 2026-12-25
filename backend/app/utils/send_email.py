@@ -2,6 +2,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
 from email import encoders
+from email.utils import formatdate
 from jinja2 import Environment, FileSystemLoader
 from app.core.config import get_settings
 import mimetypes
@@ -123,6 +124,11 @@ def send_campaign_email(
     message["From"] = f"{from_name} <{from_addr}>" if from_name else from_addr
     message["To"] = to_email
     message["Subject"] = subject
+    # Deliverability headers: a missing Date is a strong spam signal, and a
+    # List-Unsubscribe is effectively required by Gmail/Yahoo for outreach mail.
+    message["Date"] = formatdate(localtime=True)
+    message["Reply-To"] = from_addr
+    message["List-Unsubscribe"] = f"<mailto:{from_addr}?subject=unsubscribe>"
     if message_id:
         message["Message-ID"] = message_id
 
