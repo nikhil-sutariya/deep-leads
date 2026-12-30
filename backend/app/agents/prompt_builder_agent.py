@@ -1,85 +1,56 @@
 """
-Prompt Builder Agent.
-
-Reads a user's free-form description of the leads they want to find, understands
-the intent, and produces a detailed, self-contained discovery prompt that the
-`LeadDiscoveryAgent` will run against an AI search provider.
+Prompt Builder Agent: refines a free-form request into a `SearchBrief`.
 """
-import json
-from typing import Any, Dict
+from typing import Optional
 
-from google import genai
 from loguru import logger
 
-from app.core.config import get_settings
+from app.agents.ai_client import AIClient, AIProviderError
 from app.prompts.prompt_builder_prompts import get_prompt_builder_prompt
-from app.schemas.lead import BuiltDiscoveryPrompt
+from app.schemas.research import SearchBrief, SearchPurpose
+
+_DEFAULT_ROLES = {
+    SearchPurpose.JOB_SEARCH: ["Founder", "CTO", "Head of Engineering", "Recruiter / HR manager"],
+    SearchPurpose.PARTNERSHIP: ["Head of Partnerships", "Head of Business Development", "Founder"],
+}
 
 
 class PromptBuilderAgent:
-    """Agent that converts a free-form user request into a targeted discovery prompt."""
+    def __init__(self, ai: Optional[AIClient] = None):
+        self.ai = ai or AIClient()
 
-    def __init__(self):
-        self.settings = get_settings()
-        # Reasoning step — always use Gemini even if the search provider is Perplexity
-        self.client = genai.Client(api_key=self.settings.google_api_key)
-
-    def build_discovery_prompt(self, user_query: str, max_results: int = 50) -> BuiltDiscoveryPrompt:
-        """Convert the user's free-form request into a structured `BuiltDiscoveryPrompt`."""
-
-        logger.info("Building discovery prompt from user query")
-
-        prompt = get_prompt_builder_prompt(user_query=user_query, max_results=max_results)
-
+    async def build_brief(
+        self, user_query: str, max_results: int = 50, purpose: Optional[SearchPurpose] = None
+    ) -> SearchBrief:
+        """Refine the request. Falls back to using it as written if the AI call fails."""
+        prompt = get_prompt_builder_prompt(user_query, max_results, purpose.value if purpose else None)
         try:
-            response = self.client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=prompt,
-            )
-            payload = self._extract_json(response.text)
-
-            intent_summary = (payload.get("intent_summary") or "").strip()
-            discovery_prompt = (payload.get("discovery_prompt") or "").strip()
-
-            if not discovery_prompt:
-                raise ValueError("Prompt builder returned an empty discovery_prompt")
-
-            logger.info(f"Prompt builder intent: {intent_summary}")
-
-            return BuiltDiscoveryPrompt(
-                intent_summary=intent_summary or "Discover leads matching the user's description",
-                discovery_prompt=discovery_prompt,
-            )
-
-        except Exception as exc:
-            logger.error(f"Prompt builder failed, using passthrough fallback: {exc}")
-            return BuiltDiscoveryPrompt(
-                intent_summary="Direct pass-through of the user's request",
-                discovery_prompt=self._fallback_prompt(user_query, max_results),
-            )
+            brief = await self.ai.structured(prompt, SearchBrief, model=self.ai.settings.gemini_search_model)
+            if not brief.discovery_prompt.strip():
+                raise AIProviderError("empty discovery prompt")
+        except AIProviderError as exc:
+            logger.error(f"Prompt refinement failed, using the request as written: {exc}")
+            return self.fallback_brief(user_query, purpose)
+        if purpose:
+            brief.purpose = purpose
+        logger.info(f"Refined request [{brief.purpose.value}]: {brief.intent_summary}")
+        return brief
 
     @staticmethod
-    def _extract_json(text: str) -> Dict[str, Any]:
-        """Tolerantly parse JSON from the model response, stripping common fences."""
-        text = (text or "").strip()
-        if text.startswith("```"):
-            text = text.strip("`")
-            first_line, _, rest = text.partition("\n")
-            if first_line.strip().lower().startswith("json"):
-                text = rest
-            if text.endswith("```"):
-                text = text[:-3]
-        return json.loads(text)
-
-    @staticmethod
-    def _fallback_prompt(user_query: str, max_results: int) -> str:
-        """A safe, generic discovery prompt used when the builder fails."""
-        return (
-            f"Find up to {max_results} companies matching the following user request. "
-            f"Return active, currently-operating businesses with discoverable contact information. "
-            f"For each company, provide: name, website, short description, industry, "
-            f"employee count (estimate), funding stage and amount (if applicable), "
-            f"location (city, country), founded year, tech stack or capability focus, "
-            f"and any recent news.\n\n"
-            f"USER REQUEST:\n{user_query}"
+    def fallback_brief(user_query: str, purpose: Optional[SearchPurpose] = None) -> SearchBrief:
+        """A usable brief without AI. Also used for leads that never had a search request."""
+        purpose = purpose or SearchPurpose.SALES
+        return SearchBrief(
+            purpose=purpose,
+            intent_summary=user_query or "Find the right people to contact at this company",
+            user_context="",
+            discovery_prompt=(
+                "Find currently operating companies matching the request below. For each give the exact "
+                "name, official website, what it does, industry, city, country, approximate employees "
+                f"and founding year. Do not guess websites.\n\nREQUEST:\n{user_query}"
+            ),
+            fit_criteria=[user_query] if user_query else [],
+            exclusions=[],
+            target_roles=_DEFAULT_ROLES.get(purpose, ["Owner", "Founder", "CEO", "Managing Director"]),
+            research_points=["What the company does", "Size and locations", "Recent news or changes"],
         )

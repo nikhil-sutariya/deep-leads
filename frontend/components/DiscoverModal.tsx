@@ -1,9 +1,18 @@
 "use client";
 import { useState, FormEvent } from "react";
+import { DiscoverRequest, PURPOSE_LABEL, SearchPurpose } from "@/lib/types";
+
+const EXAMPLES: Record<SearchPurpose | "", string> = {
+  "": "Say who you're looking for and why. e.g. I'm a Python and GenAI engineer looking for remote-friendly PropTech companies in Dubai to work for…",
+  job_search: "e.g. I'm a full-stack GenAI engineer (Python, Next.js, RAG). Find small PropTech companies in Dubai that hire remotely…",
+  sales: "e.g. I sell booking software for clinics. Find independent dental clinics in Texas with 2-10 locations that still take bookings by phone…",
+  partnership: "e.g. We make an accounting integration. Find property management platforms in the UK that could offer it to their customers…",
+  other: "e.g. Find sustainable packaging manufacturers in Germany for a market study…",
+};
 
 interface Props {
   onClose: () => void;
-  onDiscover: (query: string, maxResults: number, venture?: string) => void;
+  onDiscover: (request: DiscoverRequest) => void;
   discovering: boolean;
 }
 
@@ -11,11 +20,19 @@ export default function DiscoverModal({ onClose, onDiscover, discovering }: Prop
   const [query, setQuery] = useState("");
   const [maxResults, setMaxResults] = useState(20);
   const [venture, setVenture] = useState("");
+  const [purpose, setPurpose] = useState<SearchPurpose | "">("");
+  const [autoEnrich, setAutoEnrich] = useState(true);
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (query.trim().length < 20) return;
-    onDiscover(query.trim(), maxResults, venture.trim() || undefined);
+    onDiscover({
+      query: query.trim(),
+      max_results: maxResults,
+      venture: venture.trim() || undefined,
+      purpose: purpose || undefined,
+      auto_enrich: autoEnrich,
+    });
   }
 
   return (
@@ -37,6 +54,24 @@ export default function DiscoverModal({ onClose, onDiscover, discovering }: Prop
         {/* Body */}
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
           <div>
+            <label htmlFor="discover-purpose" className="block text-sm font-medium text-muted mb-1.5">
+              What is this search for?
+            </label>
+            <select
+              id="discover-purpose"
+              value={purpose}
+              onChange={(e) => setPurpose(e.target.value as SearchPurpose | "")}
+              disabled={discovering}
+              className="w-full bg-background border border-border rounded-lg px-3.5 py-2.5 text-sm text-foreground focus:outline-none focus:border-indigo-500 transition"
+            >
+              <option value="">Detect from my description</option>
+              {(Object.keys(PURPOSE_LABEL) as SearchPurpose[]).map((p) => (
+                <option key={p} value={p}>{PURPOSE_LABEL[p]}</option>
+              ))}
+            </select>
+          </div>
+
+          <div>
             <label className="block text-sm font-medium text-muted mb-1.5">
               What companies are you looking for?
             </label>
@@ -45,7 +80,7 @@ export default function DiscoverModal({ onClose, onDiscover, discovering }: Prop
               onChange={(e) => setQuery(e.target.value)}
               disabled={discovering}
               rows={5}
-              placeholder="e.g. SaaS startups in healthcare based in the US with 10-100 employees that have raised seed or Series A funding and are focused on AI-powered diagnostics..."
+              placeholder={EXAMPLES[purpose]}
               className="w-full bg-background border border-border rounded-lg px-3.5 py-3 text-sm text-foreground placeholder-faint focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition resize-none"
             />
             <p className="text-xs text-faint mt-1">Minimum 20 characters. The more detail you give, the better the results.</p>
@@ -80,6 +115,20 @@ export default function DiscoverModal({ onClose, onDiscover, discovering }: Prop
               ))}
             </select>
           </div>
+
+          <label className="flex items-start gap-2.5 text-sm text-muted cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoEnrich}
+              onChange={(e) => setAutoEnrich(e.target.checked)}
+              disabled={discovering}
+              className="mt-0.5 rounded border-border"
+            />
+            <span>
+              Enrich new leads automatically
+              <span className="block text-xs text-faint">Finds contacts and insights suited to your purpose. Uses more AI calls.</span>
+            </span>
+          </label>
 
           <div className="flex items-center justify-end gap-3 pt-1">
             <button
@@ -116,7 +165,7 @@ export default function DiscoverModal({ onClose, onDiscover, discovering }: Prop
         {discovering && (
           <div className="px-5 pb-5">
             <div className="bg-indigo-500/10 border border-indigo-500/20 rounded-lg p-3 text-xs text-indigo-300">
-              Discovery is running in the background. This may take 30–60 seconds. You can close this modal and watch the leads appear.
+              Searching the web and checking each company&apos;s website. This usually takes one to three minutes. Keep this page open.
             </div>
           </div>
         )}

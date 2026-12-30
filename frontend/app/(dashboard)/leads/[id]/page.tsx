@@ -3,8 +3,11 @@ import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { api } from "@/lib/api";
 import Link from "next/link";
-import { Lead, ApiEnvelope, LeadCampaignHistory, ContactInfo, LeadContactUpdate } from "@/lib/types";
+import { Lead, ApiEnvelope, LeadCampaignHistory, LeadUpdate } from "@/lib/types";
 import StatusBadge from "@/components/StatusBadge";
+import VerificationBadge from "@/components/VerificationBadge";
+import EditCompanyForm from "@/components/EditCompanyForm";
+import { InsightsPanel, VerificationPanel } from "@/components/LeadInsights";
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -25,35 +28,6 @@ function Field({ label, value }: { label: string; value?: string | number | null
   );
 }
 
-function emptyContact(): ContactInfo {
-  return { name: "", title: "", email: "", phone: "", linkedin_url: "" };
-}
-
-function leadToEditForm(lead: Lead): LeadContactUpdate {
-  const ci = lead.company_info;
-  return {
-    email: ci.email ?? "",
-    phone: ci.phone ?? "",
-    address: ci.address ?? "",
-    city: ci.city ?? "",
-    country: ci.country ?? "",
-    notes: lead.notes ?? "",
-    decision_makers:
-      lead.enrichment_data?.decision_makers?.length
-        ? lead.enrichment_data.decision_makers.map((dm) => ({
-            name: dm.name ?? "",
-            title: dm.title ?? "",
-            email: dm.email ?? "",
-            phone: dm.phone ?? "",
-            linkedin_url: dm.linkedin_url ?? "",
-          }))
-        : [emptyContact()],
-  };
-}
-
-const inputClass =
-  "w-full bg-background border border-border rounded-lg px-3 py-2 text-sm text-foreground placeholder-faint focus:outline-none focus:border-indigo-500";
-
 export default function LeadDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -65,7 +39,6 @@ export default function LeadDetailPage() {
   const [campaignHistory, setCampaignHistory] = useState<LeadCampaignHistory[]>([]);
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [editForm, setEditForm] = useState<LeadContactUpdate>({});
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
@@ -80,53 +53,40 @@ export default function LeadDetailPage() {
       .catch(() => {});
   }, [params.id]);
 
-  function startEditing() {
-    if (!lead) return;
-    setEditForm(leadToEditForm(lead));
-    setEditing(true);
-    setEnrichMsg("");
-  }
+  // Background enrichment may still be running when this page opens.
+  const inBackground = lead?.status === "enriching" && !enriching;
+  useEffect(() => {
+    if (!inBackground) return;
+    const timer = setInterval(() => {
+      api.get<ApiEnvelope<{ lead: Lead }>>(`/leads/${params.id}`)
+        .then((res) => setLead(res.data.data.lead))
+        .catch(() => {});
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [inBackground, params.id]);
 
-  function cancelEditing() {
-    setEditing(false);
-    setEditForm({});
-  }
-
-  function updateDecisionMaker(index: number, field: keyof ContactInfo, value: string) {
-    setEditForm((prev) => {
-      const dms = [...(prev.decision_makers ?? [])];
-      dms[index] = { ...dms[index], [field]: value };
-      return { ...prev, decision_makers: dms };
-    });
-  }
-
-  function addDecisionMaker() {
-    setEditForm((prev) => ({
-      ...prev,
-      decision_makers: [...(prev.decision_makers ?? []), emptyContact()],
-    }));
-  }
-
-  function removeDecisionMaker(index: number) {
-    setEditForm((prev) => {
-      const dms = [...(prev.decision_makers ?? [])];
-      dms.splice(index, 1);
-      return { ...prev, decision_makers: dms.length ? dms : [emptyContact()] };
-    });
-  }
-
-  async function handleSaveContacts() {
+  async function handleSave(changes: LeadUpdate) {
+    if (Object.keys(changes).length === 0) {
+      setEditing(false);
+      return;
+    }
     setSaving(true);
     setEnrichMsg("");
     try {
-      const res = await api.patch<ApiEnvelope<{ lead: Lead }>>(`/leads/${params.id}`, editForm);
+      const res = await api.patch<ApiEnvelope<{ lead: Lead }>>(`/leads/${params.id}`, changes);
       setLead(res.data.data.lead);
       setEditing(false);
-      setEnrichMsg("Contact details saved");
-    } catch {
-      setEnrichMsg("Failed to save contact details");
+      setEnrichMsg(
+        changes.website || changes.website_confirmed
+          ? "Company details saved. Enrich the lead again to use this website."
+          : "Company details saved"
+      );
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      setEnrichMsg(typeof detail === "string" ? detail : "Couldn't update the company. Check the details and try again.");
     } finally {
       setSaving(false);
+      window.scrollTo({ top: 0, behavior: "smooth" });
     }
   }
 
@@ -137,9 +97,10 @@ export default function LeadDetailPage() {
     try {
       const res = await api.post<ApiEnvelope<{ lead: Lead }>>(`/leads/${params.id}/enrich`);
       setLead(res.data.data.lead);
-      setEnrichMsg("Lead enriched successfully");
-    } catch {
-      setEnrichMsg("Enrichment failed. Please try again.");
+      setEnrichMsg(res.data.message || "Lead enriched successfully");
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      setEnrichMsg(typeof detail === "string" ? detail : "Enrichment failed. Please try again.");
     } finally {
       setEnriching(false);
     }
@@ -208,6 +169,7 @@ export default function LeadDetailPage() {
           )}
         </div>
         <div className="flex items-center gap-3 flex-shrink-0 flex-wrap justify-end">
+          <VerificationBadge status={lead.verification_status} />
           <StatusBadge status={lead.status} />
           {lead.id && !editing && (
             <Link
@@ -219,13 +181,15 @@ export default function LeadDetailPage() {
           )}
           {!editing && (
             <button
-              onClick={startEditing}
-              className="cursor-pointer flex items-center gap-2 border border-border text-muted hover:text-foreground text-sm font-medium px-4 py-2 rounded-lg transition"
+              onClick={() => { setEnrichMsg(""); setEditing(true); }}
+              disabled={enriching || inBackground}
+              title={enriching || inBackground ? "Available when enrichment finishes" : undefined}
+              className="cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed flex items-center gap-2 border border-border text-muted hover:text-foreground text-sm font-medium px-4 py-2 rounded-lg transition"
             >
               <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
               </svg>
-              Edit contacts
+              Edit company
             </button>
           )}
           {!editing && (
@@ -285,163 +249,11 @@ export default function LeadDetailPage() {
       )}
 
       {editing ? (
-        <div className="space-y-4">
-          <Section title="Company contact">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs text-subtle mb-1">Company email</label>
-                <input
-                  type="email"
-                  value={editForm.email ?? ""}
-                  onChange={(e) => setEditForm((p) => ({ ...p, email: e.target.value }))}
-                  className={inputClass}
-                  placeholder="info@company.com"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-subtle mb-1">Phone</label>
-                <input
-                  value={editForm.phone ?? ""}
-                  onChange={(e) => setEditForm((p) => ({ ...p, phone: e.target.value }))}
-                  className={inputClass}
-                  placeholder="+1 555 000 0000"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs text-subtle mb-1">Address</label>
-                <input
-                  value={editForm.address ?? ""}
-                  onChange={(e) => setEditForm((p) => ({ ...p, address: e.target.value }))}
-                  className={inputClass}
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-subtle mb-1">City</label>
-                <input
-                  value={editForm.city ?? ""}
-                  onChange={(e) => setEditForm((p) => ({ ...p, city: e.target.value }))}
-                  className={inputClass}
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-subtle mb-1">Country</label>
-                <input
-                  value={editForm.country ?? ""}
-                  onChange={(e) => setEditForm((p) => ({ ...p, country: e.target.value }))}
-                  className={inputClass}
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs text-subtle mb-1">Notes</label>
-                <textarea
-                  rows={2}
-                  value={editForm.notes ?? ""}
-                  onChange={(e) => setEditForm((p) => ({ ...p, notes: e.target.value }))}
-                  className={`${inputClass} resize-none`}
-                />
-              </div>
-            </div>
-          </Section>
-
-          <Section title="Decision makers">
-            <p className="text-xs text-subtle mb-4">
-              Add or fix contacts the AI missed. The first contact with an email is used for campaigns.
-            </p>
-            <div className="space-y-4">
-              {(editForm.decision_makers ?? []).map((dm, i) => (
-                <div key={i} className="bg-background border border-border rounded-lg p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-muted">Contact {i + 1}</span>
-                    {(editForm.decision_makers?.length ?? 0) > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => removeDecisionMaker(i)}
-                        className="cursor-pointer text-xs text-red-400 hover:text-red-300"
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs text-subtle mb-1">Name</label>
-                      <input
-                        value={dm.name ?? ""}
-                        onChange={(e) => updateDecisionMaker(i, "name", e.target.value)}
-                        className={inputClass}
-                        placeholder="Jane Smith"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-subtle mb-1">Title</label>
-                      <input
-                        value={dm.title ?? ""}
-                        onChange={(e) => updateDecisionMaker(i, "title", e.target.value)}
-                        className={inputClass}
-                        placeholder="VP Product"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-subtle mb-1">Email</label>
-                      <input
-                        type="email"
-                        value={dm.email ?? ""}
-                        onChange={(e) => updateDecisionMaker(i, "email", e.target.value)}
-                        className={inputClass}
-                        placeholder="jane@company.com"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-subtle mb-1">Phone</label>
-                      <input
-                        value={dm.phone ?? ""}
-                        onChange={(e) => updateDecisionMaker(i, "phone", e.target.value)}
-                        className={inputClass}
-                      />
-                    </div>
-                    <div className="sm:col-span-2">
-                      <label className="block text-xs text-subtle mb-1">LinkedIn URL</label>
-                      <input
-                        value={dm.linkedin_url ?? ""}
-                        onChange={(e) => updateDecisionMaker(i, "linkedin_url", e.target.value)}
-                        className={inputClass}
-                        placeholder="https://linkedin.com/in/..."
-                      />
-                    </div>
-                  </div>
-                </div>
-              ))}
-              <button
-                type="button"
-                onClick={addDecisionMaker}
-                className="cursor-pointer text-sm text-indigo-400 hover:text-indigo-300"
-              >
-                + Add another contact
-              </button>
-            </div>
-          </Section>
-
-          <div className="flex gap-3 justify-end">
-            <button
-              type="button"
-              onClick={cancelEditing}
-              disabled={saving}
-              className="cursor-pointer px-4 py-2.5 text-sm text-muted border border-border rounded-lg hover:text-foreground transition"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={handleSaveContacts}
-              disabled={saving}
-              className="cursor-pointer bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white text-sm font-medium px-5 py-2.5 rounded-lg transition"
-            >
-              {saving ? "Saving…" : "Save contacts"}
-            </button>
-          </div>
-        </div>
+        <EditCompanyForm lead={lead} saving={saving} onSave={handleSave} onCancel={() => setEditing(false)} />
       ) : (
         <>
+          <VerificationPanel lead={lead} />
+          <InsightsPanel lead={lead} />
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <Section title="Company Information">
               <div className="space-y-3">
@@ -509,10 +321,16 @@ export default function LeadDetailPage() {
                   <div key={i} className="bg-background border border-border rounded-lg p-3 space-y-1.5">
                     <p className="text-sm font-medium text-foreground">{dm.name || "—"}</p>
                     {dm.title && <p className="text-xs text-indigo-400">{dm.title}</p>}
+                    {dm.confidence === "confirmed" && <p className="text-xs text-emerald-400">Named on company website</p>}
+                    {dm.confidence === "manual" && <p className="text-xs text-subtle">Entered by you</p>}
+                    {dm.confidence === "unconfirmed" && (
+                      <p className="text-xs text-amber-400/80">From web search. Check before contacting</p>
+                    )}
+                    {dm.relevance && <p className="text-xs text-subtle">{dm.relevance}</p>}
                     {dm.email ? (
                       <p className="text-xs text-muted">{dm.email}</p>
                     ) : (
-                      <p className="text-xs text-amber-400/80">No email — use Edit contacts</p>
+                      <p className="text-xs text-amber-400/80">No email. Add one with Edit company</p>
                     )}
                     {dm.phone && <p className="text-xs text-muted">{dm.phone}</p>}
                     {dm.linkedin_url && (
@@ -535,7 +353,7 @@ export default function LeadDetailPage() {
                 <p className="text-sm text-subtle">No decision makers yet.</p>
                 <p className="text-xs text-faint mt-1">
                   Run <strong className="text-subtle">Enrich Lead</strong> or use{" "}
-                  <strong className="text-subtle">Edit contacts</strong> to add them manually.
+                  <strong className="text-subtle">Edit company</strong> to add them manually.
                 </p>
               </div>
             )

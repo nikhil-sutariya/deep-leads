@@ -1,385 +1,308 @@
 """
-Lead Enrichment Agent.
+Lead Enrichment Agent: adds contacts and purpose-specific insight to a lead.
 
-Aligned with the new business-type-agnostic discovery flow, this agent's job is to
-**fill in missing contact details** so a salesperson can reach out. It is NOT a
-tech-centric intelligence-gathering agent anymore.
+Order matters:
+1. Confirm which company this is by opening its website (`CompanyVerifier`).
+2. If that fails, stop. No contacts are better than another company's contacts.
+3. Take facts from the website first, then fill gaps from web research.
+4. Research what matters for the user's purpose (open roles, buying signals...).
 
-Primary outputs (all gap-filled — never clobber values already on the lead):
-- Company website (filled on `company_info.website` if discovery missed it)
-- Company contact: `company_info.phone`, `company_info.email`, `company_info.address`
-- Decision makers: name, title, email, linkedin_url, phone
-- Social media: LinkedIn, Twitter, Facebook, Instagram, YouTube, GitHub
+Anything the user typed in themselves is always kept.
 """
 import asyncio
-import json
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
-import httpx
-from google import genai
-from google.genai import types
-from google.genai.errors import APIError
 from loguru import logger
+from pydantic import ValidationError
 
-from app.core.config import get_settings
-from app.schemas.lead import ContactInfo, Lead, LeadEnrichmentData, LeadStatus
+from app.agents.ai_client import AIClient
+from app.agents.company_verifier import CompanyVerifier, Verification, company_location
+from app.agents.lead_discovery_agent import verification_record
 from app.prompts.enrichment_prompts import (
-    build_company_contact_extraction_prompt,
-    build_decision_maker_extraction_prompt,
-    get_company_contact_prompt,
-    get_decision_maker_prompt,
+    contact_extraction_prompt,
+    contact_search_prompt,
+    describe_company,
+    insights_extraction_prompt,
+    insights_search_prompt,
+    people_extraction_prompt,
+    people_search_prompt,
 )
+from app.schemas.lead import (
+    CompanyInfo, ContactInfo, Lead, LeadEnrichmentData, LeadStatus, VerificationStatus,
+)
+from app.schemas.research import (
+    ExtractedContact, ExtractedPeople, ExtractedPerson, PurposeInsights, SearchBrief, SearchPurpose,
+)
+from app.services.site_inspector import FREE_MAIL, SiteReport, match_social, same_site
+from app.utils.email_sanitize import extract_first_email
+
+MAX_SUBPAGES = 4
+MAX_CONTACTS = 5
+CONTACT_FIELDS = ("phone", "email", "address")
+SOCIAL_FIELDS = ("linkedin", "twitter", "facebook", "instagram", "youtube", "github")
+
+_NOT_A_NAME = re.compile(
+    r"\b(ceo|cto|coo|cfo|founder|director|manager|head|officer|owner|president|team|"
+    r"unknown|n/?a|not found)\b",
+    re.I,
+)
+_LINKEDIN_PERSON = re.compile(r"^https?://(?:[a-z]{2,3}\.)?linkedin\.com/in/[^/\s]+", re.I)
 
 
 class LeadEnrichmentAgent:
-    """AI Agent for filling in missing CONTACT details on a lead."""
+    def __init__(self, ai: Optional[AIClient] = None, verifier: Optional[CompanyVerifier] = None):
+        self.ai = ai or AIClient()
+        self.verifier = verifier or CompanyVerifier(self.ai)
 
-    def __init__(self):
-        self.settings = get_settings()
-        self.provider = self.settings.ai_provider.lower()
+    async def enrich_lead(self, lead: Lead, brief: SearchBrief) -> Lead:
+        """Return an enriched copy of the lead. Raises `AIProviderError` on provider failure."""
+        lead = lead.model_copy(deep=True)
+        info = lead.company_info
+        data = lead.enrichment_data or LeadEnrichmentData()
+        extra = dict(data.additional_data or {})
+        manual_fields = set(extra.get("manual_fields") or [])
+        logger.info(f"Enriching {info.name} [{brief.purpose.value}]")
 
-        if self.provider == "gemini":
-            self.client = genai.Client(api_key=self.settings.google_api_key)
-            self.grounding_tool = types.Tool(google_search=types.GoogleSearch())
-        elif self.provider == "perplexity":
-            if not self.settings.perplexity_api_key:
-                raise ValueError("Perplexity API key not configured")
-            self.perplexity_api_key = self.settings.perplexity_api_key
-        else:
-            raise ValueError(f"Unsupported AI provider: {self.provider}")
+        check = await self.verifier.verify(
+            info, brief, subpages=MAX_SUBPAGES, website_confirmed="website" in manual_fields
+        )
+        was_verified = lead.verification_status == VerificationStatus.VERIFIED
+        lead.purpose, lead.search_brief = brief.purpose, brief
+        lead.verification_status = check.status
+        lead.fit_score = check.fit_score
+        extra["verification"] = verification_record(check)
 
-    # --------------------------- Public entry points -------------------------- #
+        if check.website:
+            info.website = CompanyInfo(name="_", website=check.website).website
+        # A dead website doesn't discredit details from an earlier verified run, but
+        # details nobody ever checked must not stay around to be emailed.
+        unchecked = check.status == VerificationStatus.NEEDS_REVIEW and not was_verified
+        # Set when the user corrected the website: what we had came from the old one.
+        replaced = extra.pop("replaced_website", None)
+        if replaced:
+            extra.pop("insights", None)
+        if check.wrong_identity or unchecked or replaced:
+            self._set_aside(info, data, extra, manual_fields)
 
-    async def enrich_lead(self, lead: Lead) -> Lead:
-        """Enrich a lead by finding the most important contact details:
-        website, company phone / email / address, decision makers, social media.
-
-        Gracefully gap-fills — only writes values that are currently missing on
-        the lead, so we never clobber data the discovery agent already produced.
-        """
-        logger.info(f"Enriching lead: {lead.company_info.name}")
-
-        try:
-            lead.status = LeadStatus.ENRICHING
-
-            existing = lead.enrichment_data or LeadEnrichmentData()
-
-            # 1. Company-level contact info (website / phone / email / address / social)
-            contact = await self._find_company_contact(lead)
-
-            if contact.get("website") and not lead.company_info.website:
-                lead.company_info.website = contact["website"]
-            if contact.get("phone") and not lead.company_info.phone:
-                lead.company_info.phone = contact["phone"]
-            if contact.get("email") and not lead.company_info.email:
-                lead.company_info.email = contact["email"]
-            if contact.get("address") and not lead.company_info.address:
-                lead.company_info.address = contact["address"]
-
-            merged_social = dict(existing.social_media or {})
-            merged_social.update(
-                {k: v for k, v in (contact.get("social_media") or {}).items() if v}
-            )
-            social_media = merged_social or None
-
-            # 2. Decision makers — always refresh (emails and roles change)
-            decision_makers = await self._find_decision_makers(lead)
-
-            # 3. Compose updated enrichment data
-            enrichment_data = LeadEnrichmentData(
-                decision_makers=decision_makers or existing.decision_makers,
-                social_media=social_media,
-                additional_data=existing.additional_data,
-            )
-
-            lead.enrichment_data = enrichment_data
-            lead.status = LeadStatus.ENRICHED
-
-            logger.info(f"Successfully enriched: {lead.company_info.name}")
+        if check.status == VerificationStatus.NEEDS_REVIEW:
+            logger.warning(f"{info.name}: not enriched - {check.reason}")
+            lead.status = LeadStatus.DISCOVERED
+            lead.enrichment_data = data.model_copy(update={"additional_data": extra})
             return lead
 
-        except Exception as e:
-            logger.error(f"Error enriching lead {lead.company_info.name}: {e}")
-            lead.status = LeadStatus.DISCOVERED
-            raise
+        site = check.site if check.site and check.site.pages else None
+        company = self._identity(info, check)
+        contact, people, insights = await asyncio.gather(
+            self._find_contact(company, site),
+            self._find_people(company, site, brief, str(info.website or "")),
+            self._find_insights(company, site, brief),
+        )
 
-    async def batch_enrich_leads(self, leads: List[Lead], max_concurrent: int = 3) -> List[Lead]:
-        """Enrich multiple leads with bounded concurrency to respect rate limits."""
+        self._apply_contact(info, extra, manual_fields, contact, site)
+        data.social_media = self._merge_socials(data.social_media, contact, site, manual_fields)
+        data.decision_makers = self._merge_people(data.decision_makers or [], people, extra)
+        extra["insights"] = insights
+        data.additional_data = extra
+        lead.enrichment_data = data
+        lead.status = LeadStatus.ENRICHED
+        return lead
 
-        enriched_leads: List[Lead] = []
+    # ------------------------------ Research steps ----------------------------- #
 
-        for i in range(0, len(leads), max_concurrent):
-            batch = leads[i : i + max_concurrent]
+    @staticmethod
+    def _identity(info: CompanyInfo, check: Verification) -> str:
+        """Company description for prompts, preferring what its own website says."""
+        a = check.assessment
+        name = info.name
+        if a and a.official_name and a.official_name.lower() != name.lower():
+            name = f"{name} (official name: {a.official_name})"
+        return describe_company(
+            name,
+            str(info.website) if info.website else None,
+            company_location(info) or (a.location if a else None),
+            (a.what_they_do if a else None) or info.description or info.industry,
+        )
 
-            tasks = [self.enrich_lead(lead) for lead in batch]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+    async def _find_contact(self, company: str, site: Optional[SiteReport]) -> ExtractedContact:
+        """Research contact details, unless the website already gave us the essentials."""
+        if site and site.emails and site.phones and "linkedin" in site.socials:
+            return await self.ai.structured(
+                contact_extraction_prompt(company, site.as_prompt_text()), ExtractedContact
+            )
+        research = await self.ai.search(contact_search_prompt(company))
+        evidence = f"{site.as_prompt_text()}\n\n{research}" if site else research
+        return await self.ai.structured(contact_extraction_prompt(company, evidence), ExtractedContact)
 
-            for result in results:
-                if isinstance(result, Exception):
-                    logger.error(f"Enrichment failed: {result}")
-                else:
-                    enriched_leads.append(result)
+    async def _find_people(
+        self, company: str, site: Optional[SiteReport], brief: SearchBrief, website: str
+    ) -> List[ContactInfo]:
+        research = await self.ai.search(people_search_prompt(company, brief))
+        found = await self.ai.structured(
+            people_extraction_prompt(company, site.as_prompt_text() if site else "", research, brief),
+            ExtractedPeople,
+            model=self.ai.settings.gemini_search_model,
+        )
+        evidence = f"{site.as_prompt_text() if site else ''}\n{research}"
+        people = [c for c in (self._to_contact(p, site, website, evidence) for p in found.people) if c]
+        # Best to contact first: named on the website, then reachable by email.
+        people.sort(key=lambda c: (c.confidence != "confirmed", not c.email))
+        return people[:MAX_CONTACTS]
 
-            await asyncio.sleep(2)
+    async def _find_insights(
+        self, company: str, site: Optional[SiteReport], brief: SearchBrief
+    ) -> Dict[str, Any]:
+        research = await self.ai.search(insights_search_prompt(company, brief))
+        site_text = site.as_prompt_text() if site else ""
+        insights = await self.ai.structured(
+            insights_extraction_prompt(company, site_text, research, brief),
+            PurposeInsights,
+            model=self.ai.settings.gemini_search_model,
+        )
+        evidence = f"{site_text}\n{research}"
+        links = {url.rstrip("/") for page in (site.pages if site else []) for url, _ in page.links}
+        links |= {page.url.rstrip("/") for page in (site.pages if site else [])}
 
-        return enriched_leads
+        def known(url: Optional[str]) -> Optional[str]:
+            """Drop links the model made up: they must occur in what it was given."""
+            if not url or not url.startswith(("http://", "https://")):
+                return None
+            return url if url.rstrip("/") in links or url in evidence else None
 
-    # ----------------------------- Per-step calls ----------------------------- #
+        record = insights.model_dump()
+        for finding in record["findings"]:
+            finding["source_url"] = known(finding["source_url"])
+        if brief.purpose != SearchPurpose.JOB_SEARCH:
+            record["open_roles"] = []
+        for role in record["open_roles"]:
+            role["url"] = known(role["url"])
+        record["careers_url"] = site.careers_url if site else None
+        record["purpose"] = brief.purpose.value
+        return record
 
-    async def _find_company_contact(self, lead: Lead) -> Dict[str, Any]:
-        """Find company-level website / phone / email / address / social media."""
+    # --------------------------------- Merging --------------------------------- #
 
-        prompt = get_company_contact_prompt(
-            company_name=lead.company_info.name,
-            website=str(lead.company_info.website) if lead.company_info.website else "unknown",
-            location=(
-                lead.company_info.location
-                or lead.company_info.city
-                or lead.company_info.country
-                or "unknown"
+    @staticmethod
+    def _to_contact(
+        person: ExtractedPerson, site: Optional[SiteReport], website: str, evidence: str
+    ) -> Optional[ContactInfo]:
+        """Keep a person only if they are real, and tied to this exact company."""
+        name = " ".join(person.name.split())
+        if person.works_at_this_company != "yes" or len(name) < 3 or _NOT_A_NAME.search(name):
+            return None
+        on_site = bool(site and site.mentions(name))
+        email = extract_first_email(person.email)
+        if email and not ((site and email in site.emails) or same_site(email, website)):
+            email = None  # an address at some other organisation
+        linkedin = person.linkedin_url or ""
+        if not _LINKEDIN_PERSON.match(linkedin) or linkedin.split("://")[-1].rstrip("/") not in evidence:
+            linkedin = None
+        source = person.source_url if person.source_url and person.source_url in evidence else None
+        try:
+            return ContactInfo(
+                name=name,
+                title=person.title,
+                email=email,
+                phone=person.phone,
+                linkedin_url=linkedin,
+                confidence="confirmed" if on_site else "unconfirmed",
+                relevance=person.relevance,
+                source_url=source if (source or "").startswith("http") else None,
+            )
+        except ValidationError as exc:
+            logger.debug(f"Skipping contact {name}: {exc}")
+            return None
+
+    @staticmethod
+    def _set_aside(info: CompanyInfo, data: LeadEnrichmentData, extra: dict, manual_fields: set) -> None:
+        """Move details that belong to a wrong website out of the way, without losing them."""
+        previous = dict(extra.get("previous_details") or {})
+        for name in CONTACT_FIELDS:
+            if getattr(info, name) and name not in manual_fields:
+                previous[name] = getattr(info, name)
+                setattr(info, name, None)
+        links = data.social_media or {}
+        old_links = {p: url for p, url in links.items() if p not in manual_fields}
+        if old_links:
+            previous["social_media"] = old_links
+            data.social_media = {p: url for p, url in links.items() if p in manual_fields} or None
+        old = [c for c in data.decision_makers or [] if c.confidence != "manual"]
+        if old:
+            previous["decision_makers"] = [c.model_dump(mode="json", exclude_none=True) for c in old]
+            data.decision_makers = [c for c in data.decision_makers or [] if c.confidence == "manual"]
+        if previous:
+            extra["previous_details"] = previous
+
+    @staticmethod
+    def _apply_contact(
+        info: CompanyInfo, extra: dict, manual_fields: set, found: ExtractedContact, site: Optional[SiteReport]
+    ) -> None:
+        website = str(info.website or "")
+        found_email = extract_first_email(found.email)
+        on_site = site.emails if site else []
+
+        def acceptable(email: Optional[str]) -> bool:
+            if not email:
+                return False
+            return email in on_site or same_site(email, website) or email.rsplit("@", 1)[1] in FREE_MAIL
+
+        # (value from the website, value from research)
+        options: Dict[str, Tuple[Optional[str], Optional[str]]] = {
+            "email": (
+                found_email if found_email in on_site else (on_site[0] if on_site else None),
+                found_email if acceptable(found_email) else None,
             ),
-            industry=lead.company_info.industry or "unknown",
-        )
+            "phone": (site.phones[0] if site and site.phones else None, found.phone),
+            "address": (None, found.address),
+        }
+        for name, (official, researched) in options.items():
+            if name in manual_fields:
+                continue
+            current = getattr(info, name)
+            if name == "email" and current and not acceptable(current):
+                extra.setdefault("previous_details", {})["email"] = current
+                current = None
+            setattr(info, name, official or current or researched)
 
-        try:
-            response = await self._call_ai_provider_async(prompt)
-            if not response["success"]:
-                logger.info(response["reason"])
-                return {}
-
-            extraction_prompt = build_company_contact_extraction_prompt(response["results"])
-            structured = await self._call_extraction_prompt_async(extraction_prompt)
-            return self._parse_contact_response(structured)
-
-        except Exception as e:
-            logger.error(f"Error finding company contact for {lead.company_info.name}: {e}")
-            return {}
-
-    async def _find_decision_makers(self, lead: Lead) -> List[ContactInfo]:
-        """Find decision makers appropriate for this business type."""
-
-        prompt = get_decision_maker_prompt(
-            company_name=lead.company_info.name,
-            website=str(lead.company_info.website) if lead.company_info.website else "unknown",
-            industry=lead.company_info.industry,
-        )
-
-        try:
-            response = await self._call_ai_provider_async(prompt)
-            if not response["success"]:
-                logger.info(response["reason"])
-                return []
-
-            extraction_prompt = build_decision_maker_extraction_prompt(response["results"])
-            structured = await self._call_extraction_prompt_async(extraction_prompt)
-
-            decision_makers = self._parse_decision_makers(structured)
-            logger.info(
-                f"Found {len(decision_makers)} decision makers for {lead.company_info.name}"
+    @staticmethod
+    def _merge_socials(
+        current: Optional[Dict[str, str]], found: ExtractedContact, site: Optional[SiteReport],
+        manual_fields: set,
+    ) -> Optional[Dict[str, str]]:
+        """The user's own links win, then those on the website. Handles, prose and wrong-site links are dropped."""
+        merged = {p: url for p, url in (current or {}).items() if p in manual_fields}
+        for platform in SOCIAL_FIELDS:
+            typed = (current or {}).get(platform) if platform in manual_fields else None
+            url = (
+                typed
+                or (site.socials.get(platform) if site else None)
+                or match_social(platform, getattr(found, platform))
+                or match_social(platform, (current or {}).get(platform))
             )
-            return decision_makers
-
-        except Exception as e:
-            logger.error(f"Error finding decision makers for {lead.company_info.name}: {e}")
-            return []
-
-    # ---------------------------- AI provider calls --------------------------- #
-
-    async def _call_ai_provider_async(self, prompt: str) -> Dict[str, Any]:
-        """Route to the configured AI provider (async)."""
-
-        if self.provider == "gemini":
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, self._call_gemini, prompt)
-        if self.provider == "perplexity":
-            results = await self._call_perplexity_async(prompt)
-            return {"success": True, "results": results, "reason": None}
-        raise ValueError(f"Unsupported provider: {self.provider}")
-
-    def _call_gemini(self, prompt: str) -> Dict[str, Any]:
-        """Call Gemini with Google Search grounding, looping through tool calls."""
-
-        contents: List[Any] = [prompt]
-        config = types.GenerateContentConfig(tools=[self.grounding_tool])
-
-        for _ in range(3):
-            try:
-                response = self.client.models.generate_content(
-                    model="gemini-2.5-flash-lite",
-                    contents=contents,
-                    config=config,
-                )
-            except APIError as e:
-                return {"success": False, "results": None, "reason": f"Gemini API error: {e}"}
-
-            if response.text:
-                return {"success": True, "results": response.text, "reason": None}
-
-            if response.function_calls:
-                contents.append(response.candidates[0].content)
-                continue
-
-            if not response.candidates:
-                return {"success": False, "results": None, "reason": "Empty response from Gemini."}
-
-            candidate = response.candidates[0]
-            if candidate.finish_reason == types.FinishReason.SAFETY:
-                return {"success": False, "results": response.text, "reason": "Response blocked for safety."}
-
-            return {"success": False, "results": response.text, "reason": "No text and no tool call."}
-
-        return {"success": False, "results": None, "reason": "Failed after 3 tool-call turns."}
-
-    async def _call_perplexity_async(self, prompt: str) -> str:
-        """Call Perplexity's online model."""
-
-        url = "https://api.perplexity.ai/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.perplexity_api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": "sonar",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a research assistant that finds public contact details "
-                        "for businesses (any type of business — not just tech). Use only "
-                        "publicly verifiable information."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.3,
-            "max_tokens": 2048,
-        }
-
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
-                result = response.json()
-                return result["choices"][0]["message"]["content"]
-        except httpx.HTTPError as e:
-            logger.error(f"Perplexity API error: {e}")
-            raise
-        except Exception as e:
-            logger.error(f"Error calling Perplexity: {e}")
-            raise
-
-    def _call_extraction_prompt(self, prompt: str) -> Dict[str, Any]:
-        """Run a structured-JSON extraction pass through Gemini Flash-Lite."""
-
-        try:
-            if not hasattr(self, "client"):
-                raise RuntimeError("Extraction prompts require the Gemini client to be configured.")
-            response = self.client.models.generate_content(
-                model="gemini-2.5-flash-lite",
-                contents=prompt,
-            )
-            text = (response.text or "").strip()
-
-            if text.startswith("```"):
-                text = text.strip("`")
-                first_line, _, rest = text.partition("\n")
-                if first_line.strip().lower().startswith("json"):
-                    text = rest
-                if text.endswith("```"):
-                    text = text[:-3]
-
-            return json.loads(text)
-        except Exception as e:
-            raise RuntimeError(f"Extraction prompt failed: {e}")
-
-    async def _call_extraction_prompt_async(self, prompt: str) -> Dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._call_extraction_prompt, prompt)
-
-    # ----------------------------- Response parsers --------------------------- #
-
-    def _parse_contact_response(self, payload: Any) -> Dict[str, Any]:
-        """Convert the extracted company-contact JSON into a clean dict."""
-
-        if isinstance(payload, str):
-            payload = json.loads(payload)
-        if not isinstance(payload, dict):
-            return {}
-
-        contact = {
-            "website": self._sanitize_text(payload.get("website")),
-            "phone": self._sanitize_text(payload.get("phone")),
-            "email": self._sanitize_email(payload.get("email")),
-            "address": self._sanitize_text(payload.get("address")),
-            "social_media": self._sanitize_dict(payload.get("social_media")),
-        }
-        return {k: v for k, v in contact.items() if v}
-
-    def _parse_decision_makers(self, payload: Any) -> List[ContactInfo]:
-        """Convert the extracted decision-maker JSON into ContactInfo records."""
-
-        if isinstance(payload, str):
-            payload = json.loads(payload)
-
-        contacts_raw: List[Dict[str, Any]] = []
-        if isinstance(payload, dict):
-            contacts_raw = payload.get("decision_makers") or payload.get("contacts") or []
-        elif isinstance(payload, list):
-            contacts_raw = payload
-
-        decision_makers: List[ContactInfo] = []
-        for entry in contacts_raw:
-            if not isinstance(entry, dict):
-                continue
-
-            contact_data = {
-                "name": entry.get("name"),
-                "title": entry.get("title"),
-                "email": self._sanitize_email(entry.get("email")),
-                "linkedin_url": entry.get("linkedin_url"),
-                "phone": entry.get("phone"),
-            }
-
-            try:
-                decision_makers.append(ContactInfo(**contact_data))
-            except Exception as exc:
-                logger.debug(f"Skipping invalid contact record: {exc}")
-                continue
-
-        return decision_makers[:5]
-
-    # ------------------------------- Sanitizers ------------------------------- #
+            if url:
+                merged[platform] = url
+        return merged or None
 
     @staticmethod
-    def _sanitize_text(value: Any) -> Optional[str]:
-        # Note: bool is a subclass of int — exclude it so True/False never become "True"/"False".
-        if isinstance(value, bool):
-            return None
-        if isinstance(value, (str, int, float)):
-            text = str(value).strip()
-            return text or None
-        return None
+    def _merge_people(current: List[ContactInfo], found: List[ContactInfo], extra: dict) -> List[ContactInfo]:
+        """Manual contacts first, then new ones.
 
-    @staticmethod
-    def _sanitize_email(value: Any) -> Optional[str]:
-        from app.utils.email_sanitize import extract_first_email
-
-        text = LeadEnrichmentAgent._sanitize_text(value)
-        return extract_first_email(text) if text else None
-
-    @staticmethod
-    def _sanitize_dict(value: Any) -> Optional[Dict[str, str]]:
-        """Keep only clean string values (e.g. social URLs).
-
-        The model sometimes returns booleans like {"linkedin": true} to mean
-        "has a profile"; those carry no usable value, so we drop them rather
-        than letting them break Dict[str, str] validation downstream.
+        If nobody new was found, contacts from an earlier checked run are kept.
+        Contacts that were never checked (saved before verification existed) are
+        set aside unless this run found them again.
         """
-        if not isinstance(value, dict):
-            return None
-        cleaned: Dict[str, str] = {}
-        for k, v in value.items():
-            text = LeadEnrichmentAgent._sanitize_text(v)
-            if text and text.lower() not in ("true", "false", "none", "null"):
-                cleaned[str(k)] = text
-        return cleaned or None
+        def key(contact: ContactInfo) -> str:
+            return re.sub(r"\W+", "", (contact.name or "").lower())
+
+        kept = [c for c in current if c.confidence == "manual"]
+        taken = {key(c) for c in kept}
+        kept += [c for c in found if key(c) not in taken] or [
+            c for c in current if c.confidence in ("confirmed", "unconfirmed")
+        ]
+        taken = {key(c) for c in kept}
+        dropped = [c for c in current if c.name and key(c) not in taken]
+        if dropped:
+            extra.setdefault("previous_details", {})["decision_makers"] = [
+                c.model_dump(mode="json", exclude_none=True) for c in dropped
+            ]
+        return kept

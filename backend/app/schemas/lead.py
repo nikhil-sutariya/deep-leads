@@ -7,6 +7,8 @@ from datetime import datetime
 from enum import Enum
 import uuid
 
+from app.schemas.research import SearchBrief, SearchPurpose
+
 _HTTP_URL = TypeAdapter(HttpUrl)
 
 def _coerce_url(value: Any) -> Optional[str]:
@@ -95,6 +97,12 @@ class LeadDiscoveryRequest(BaseModel):
         max_length=120,
         description="Tag grouping leads by business idea / startup venture",
     )
+    purpose: Optional[SearchPurpose] = Field(
+        None, description="Why you want these companies. Detected from the query when omitted."
+    )
+    auto_enrich: bool = Field(
+        default=False, description="Enrich the new leads in the background once they are saved"
+    )
 
     class Config:
         json_schema_extra = {
@@ -110,10 +118,11 @@ class LeadDiscoveryRequest(BaseModel):
         }
 
 
-class BuiltDiscoveryPrompt(BaseModel):
-    """Output of the prompt builder agent, consumed by the lead discovery agent."""
-    intent_summary: str = Field(description="Short human-readable summary of what we'll search for")
-    discovery_prompt: str = Field(description="Detailed prompt that will be passed to the lead discovery agent")
+class VerificationStatus(str, Enum):
+    """Whether we have confirmed the company is who we think it is."""
+    VERIFIED = "verified"          # its own website was opened and matches
+    UNVERIFIED = "unverified"      # could not be checked (site blocks bots, too little text...)
+    NEEDS_REVIEW = "needs_review"  # website is dead, a placeholder or another company
 
 
 class CompanyInfo(BaseModel):
@@ -153,6 +162,11 @@ class ContactInfo(BaseModel):
     email: Optional[str] = None
     linkedin_url: Optional[HttpUrl] = None
     phone: Optional[str] = None
+    # "confirmed" = named on the company's website, "unconfirmed" = web search only,
+    # "manual" = entered by the user, None = saved before contacts were checked
+    confidence: Optional[str] = None
+    relevance: Optional[str] = None
+    source_url: Optional[str] = None
 
     @field_validator("linkedin_url", mode="before")
     @classmethod
@@ -176,8 +190,25 @@ class ContactInfoUpdate(BaseModel):
     phone: Optional[str] = None
 
 
-class LeadContactUpdate(BaseModel):
-    """Manual update of company contact and enrichment data."""
+class LeadUpdate(BaseModel):
+    """Manual correction of a lead.
+
+    Only fields present in the request change; null or "" clears one.
+    """
+    company_name: Optional[str] = Field(None, max_length=300)
+    website: Optional[str] = None
+    # True = never replace this website during enrichment. Implied by changing `website`.
+    website_confirmed: Optional[bool] = None
+    description: Optional[str] = None
+    industry: Optional[str] = None
+    employee_count: Optional[int] = Field(None, ge=0, le=2_000_000_000)
+    founded_year: Optional[int] = Field(None, ge=1000, le=2100)
+    funding_stage: Optional[str] = None
+    funding_amount_millions: Optional[float] = Field(None, ge=0)
+    tech_stack: Optional[List[str]] = None
+    location: Optional[str] = None
+    venture: Optional[str] = None
+    social_media: Optional[Dict[str, Optional[str]]] = None
     email: Optional[str] = None
     phone: Optional[str] = None
     address: Optional[str] = None
@@ -231,9 +262,27 @@ class Lead(BaseModel):
     notes: Optional[str] = None
     venture: Optional[str] = None
     source_query: Optional[str] = None
+    purpose: Optional[SearchPurpose] = None
+    search_brief: Optional[SearchBrief] = None
+    fit_score: Optional[int] = None
+    verification_status: Optional[VerificationStatus] = None
 
     class Config:
         from_attributes = True
+
+
+class RejectedCompany(BaseModel):
+    """A company discovery found but did not save, and why."""
+    name: str
+    reason: str
+
+
+class DiscoverySummary(BaseModel):
+    """How the request was understood and what was filtered out."""
+    purpose: SearchPurpose
+    intent_summary: str
+    duplicates_skipped: int = 0
+    rejected: List[RejectedCompany] = []
 
 
 class LeadResponse(BaseModel):
@@ -247,6 +296,7 @@ class LeadListResponse(BaseModel):
     total: int
     page: int = 1
     page_size: int = 50
+    search: Optional[DiscoverySummary] = None
 
 
 class LeadEnvelope(BaseModel):
@@ -263,10 +313,6 @@ class LeadListEnvelope(BaseModel):
     data: LeadListResponse
 
 
-class ExtractionResult(BaseModel):
-    companies: List[CompanyInfo]
-
-
 # ============ Saved Search Models ============
 
 class SavedSearchCreate(BaseModel):
@@ -276,6 +322,7 @@ class SavedSearchCreate(BaseModel):
     venture: Optional[str] = Field(None, max_length=120)
     cadence: str = Field(default="off", description="off | daily | weekly")
     enabled: bool = True
+    purpose: Optional[SearchPurpose] = None
 
 
 class SavedSearchUpdate(BaseModel):
@@ -285,6 +332,7 @@ class SavedSearchUpdate(BaseModel):
     venture: Optional[str] = None
     cadence: Optional[str] = None
     enabled: Optional[bool] = None
+    purpose: Optional[SearchPurpose] = None
 
 
 class SavedSearch(BaseModel):
@@ -295,6 +343,7 @@ class SavedSearch(BaseModel):
     venture: Optional[str] = None
     cadence: str = "off"
     enabled: bool = True
+    purpose: Optional[SearchPurpose] = None
     last_run_at: Optional[datetime] = None
     last_run_new_count: int = 0
     total_found: int = 0

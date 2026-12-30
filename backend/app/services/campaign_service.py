@@ -45,9 +45,9 @@ def resolve_recipient(
             return preferred_email, None
 
     if lead.enrichment_data and lead.enrichment_data.decision_makers:
-        dm = lead.enrichment_data.decision_makers[0]
-        if dm.email:
-            return dm.email, dm.name
+        for dm in lead.enrichment_data.decision_makers:
+            if dm.email:
+                return dm.email, dm.name
 
     if lead.company_info.email:
         return str(lead.company_info.email), None

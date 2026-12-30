@@ -1,7 +1,7 @@
 "use client";
 import { FormEvent, useEffect, useState } from "react";
 import { api } from "@/lib/api";
-import { SavedSearch, SavedSearchPayload } from "@/lib/types";
+import { PURPOSE_LABEL, SavedSearch, SavedSearchPayload, SearchPurpose } from "@/lib/types";
 
 const inputClass =
   "w-full bg-background border border-border rounded-lg px-3 py-2 text-sm text-foreground placeholder-faint focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition";
@@ -25,6 +25,7 @@ function SearchModal({
   const [maxResults, setMaxResults] = useState(initial?.max_results ?? 25);
   const [venture, setVenture] = useState(initial?.venture ?? "");
   const [cadence, setCadence] = useState<SavedSearch["cadence"]>(initial?.cadence ?? "off");
+  const [purpose, setPurpose] = useState<SearchPurpose | "">(initial?.purpose ?? "");
   const [error, setError] = useState("");
 
   async function submit(e: FormEvent) {
@@ -40,6 +41,7 @@ function SearchModal({
       max_results: maxResults,
       venture: venture.trim() || undefined,
       cadence,
+      purpose: purpose || null,
     });
   }
 
@@ -63,6 +65,13 @@ function SearchModal({
           <div>
             <label className={labelClass}>Discovery query</label>
             <textarea value={query} onChange={(e) => setQuery(e.target.value)} rows={5} className={`${inputClass} resize-none`} placeholder="Describe the companies to find… (min 20 chars)" />
+          </div>
+          <div>
+            <label htmlFor="search-purpose" className={labelClass}>What is this search for?</label>
+            <select id="search-purpose" value={purpose} onChange={(e) => setPurpose(e.target.value as SearchPurpose | "")} className={inputClass}>
+              <option value="">Detect from the query</option>
+              {(Object.keys(PURPOSE_LABEL) as SearchPurpose[]).map((p) => <option key={p} value={p}>{PURPOSE_LABEL[p]}</option>)}
+            </select>
           </div>
           <div className="grid grid-cols-3 gap-3">
             <div>

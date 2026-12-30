@@ -46,9 +46,9 @@ class LeadDB(Base):
     tech_stack = Column(JSON)
 
     # Enrichment data
-    decision_makers = Column(JSON)   # list of {name, title, email, linkedin_url, phone}
+    decision_makers = Column(JSON)   # list of ContactInfo dicts
     social_media = Column(JSON)      # dict of {linkedin, twitter, facebook, ...}
-    additional_data = Column(JSON)   # free-form extras (awards, notes, etc.)
+    additional_data = Column(JSON)   # verification, insights, previous_contacts, manual_fields
 
     # Status
     status = Column(SQLEnum(LeadStatus), default=LeadStatus.DISCOVERED, index=True)
@@ -62,6 +62,12 @@ class LeadDB(Base):
     notes = Column(Text)
     source_query = Column(Text)  # Original free-form user query
     venture = Column(String, index=True)  # Business idea / project tag
+
+    # Why the user wants this company, and how well it checked out
+    purpose = Column(String, index=True)        # SearchPurpose value
+    search_brief = Column(JSON)                 # refined request, reused by enrichment
+    fit_score = Column(Integer)                 # 0-100 against the brief
+    verification_status = Column(String, index=True)  # VerificationStatus value
 
     # Relationships
     campaign_emails = relationship("CampaignEmailDB", back_populates="lead")
@@ -160,6 +166,7 @@ class SavedSearchDB(Base):
     query = Column(Text, nullable=False)
     max_results = Column(Integer, default=25)
     venture = Column(String)
+    purpose = Column(String)  # SearchPurpose value; detected from the query when null
 
     cadence = Column(String, default="off")  # off | daily | weekly
     enabled = Column(Integer, default=1)      # stored as 0/1 for portability

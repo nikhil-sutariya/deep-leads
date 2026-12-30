@@ -1,7 +1,6 @@
 """
 API endpoints for lead management
 """
-import asyncio
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -22,15 +21,18 @@ from app.schemas.lead import (
     LeadStatus,
     LeadEnvelope,
     LeadListEnvelope,
-    LeadContactUpdate,
+    LeadUpdate,
     CampaignStatus,
+    VerificationStatus,
 )
+from app.schemas.research import SearchPurpose
 from app.schemas.user import CurrentUser
 from app.api.deps.auth_deps import get_current_user
-from app.services.lead_service import LeadService
-from app.agents.prompt_builder_agent import PromptBuilderAgent
-from app.agents.lead_discovery_agent import LeadDiscoveryAgent
-from app.agents.lead_enrichment_agent import LeadEnrichmentAgent
+from app.services.lead_service import LeadService, contacts_to_json
+from app.agents.ai_client import AIProviderError
+from app.services.discovery_service import (
+    enrich_by_id, enrich_in_background, enrich_many, run_discovery,
+)
 from app.messages.leads import InfoMessage, ErrorMessage
 from app.models.lead import LeadDB, CampaignDB, CampaignEmailDB, CampaignAttachmentDB
 from app.services.campaign_service import get_lead_campaign_history
@@ -44,11 +46,6 @@ def _ensure_lead_owner(db_lead: Optional[LeadDB], user_id: uuid.UUID) -> None:
         raise HTTPException(status_code=404, detail="Lead not found")
     if db_lead.user_id is None or db_lead.user_id != user_id:
         raise HTTPException(status_code=404, detail="Lead not found")
-
-# Initialize agents
-prompt_builder_agent = PromptBuilderAgent()
-discovery_agent = LeadDiscoveryAgent()
-enrichment_agent = LeadEnrichmentAgent()
 
 
 @router.post("", response_model=LeadEnvelope)
@@ -79,63 +76,54 @@ async def discover_leads(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Discover new leads from a free-form description.
+    Discover companies from a free-form description, for any purpose.
 
-    Flow:
-    1. The **prompt builder agent** reads the user's plain-English description
-       and produces a detailed, well-targeted discovery prompt.
-    2. The **lead discovery agent** runs that prompt against the configured
-       AI provider (with web/Google Search grounding) and extracts structured
-       company records.
-    3. The records are persisted and returned.
+    1. The request is refined into a search brief, including WHY the user wants
+       these companies (job search, sales, partnership...).
+    2. Companies are researched on the web; each one's website is opened to
+       confirm it is real, is the right company, and fits the request.
+    3. New companies are saved. With `auto_enrich`, they are then enriched in
+       the background for the same purpose.
     """
     try:
-        logger.info(f"Lead discovery request: {request.query[:120]}...")
-
-        built_prompt = await asyncio.to_thread(
-            prompt_builder_agent.build_discovery_prompt,
+        run = await run_discovery(
+            db,
+            current_user.id,
             request.query,
             request.max_results,
-        )
-        logger.info(f"Prompt builder intent: {built_prompt.intent_summary}")
-
-        discovered_leads = await asyncio.to_thread(
-            discovery_agent.discover_from_prompt,
-            built_prompt,
-            request.max_results,
-        )
-
-        # Skip companies we already have for this user (dedup / already-contacted guard).
-        new_leads, skipped = await LeadService.filter_new_leads(
-            db, current_user.id, discovered_leads
-        )
-
-        db_leads = await LeadService.bulk_create_leads(
-            db,
-            new_leads,
-            user_id=current_user.id,
-            source_query=request.query,
             venture=request.venture,
+            purpose=request.purpose,
         )
+        if request.auto_enrich and run.leads:
+            for row in run.leads:
+                row.status = LeadStatus.ENRICHING
+            await db.commit()
+            background_tasks.add_task(
+                enrich_in_background, [row.id for row in run.leads], current_user.id
+            )
 
-        leads = [LeadService._db_lead_to_schema(db_lead) for db_lead in db_leads]
-
-        message = f"Discovered {len(leads)} new leads"
-        if skipped:
-            message += f" ({skipped} duplicates skipped)"
-        logger.info(f"Discovered {len(leads)} new leads, {skipped} duplicates skipped")
+        notes = []
+        if run.summary.duplicates_skipped:
+            notes.append(f"{run.summary.duplicates_skipped} duplicates skipped")
+        if run.summary.rejected:
+            notes.append(f"{len(run.summary.rejected)} filtered out")
+        message = f"Discovered {len(run.leads)} new leads" + (f" ({', '.join(notes)})" if notes else "")
 
         return {
             "success": True,
             "message": message,
             "data": {
-                "leads": leads,
-                "total": len(leads),
+                "leads": [LeadService._db_lead_to_schema(row) for row in run.leads],
+                "total": len(run.leads),
                 "page": 1,
-                "page_size": len(leads),
+                "page_size": len(run.leads),
+                "search": run.summary,
             },
         }
 
+    except AIProviderError as e:
+        logger.error(f"Lead discovery failed at the AI provider: {e}")
+        raise HTTPException(status_code=502, detail=ErrorMessage.ai_unavailable)
     except Exception as e:
         logger.error(f"Error in lead discovery: {e}")
         raise HTTPException(status_code=500, detail=ErrorMessage.server_error)
@@ -147,6 +135,7 @@ async def get_leads(
     limit: int = 50,
     status: Optional[LeadStatus] = None,
     venture: Optional[str] = None,
+    purpose: Optional[SearchPurpose] = None,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -163,6 +152,8 @@ async def get_leads(
             query = query.where(LeadDB.status == status)
         if venture:
             query = query.where(LeadDB.venture == venture)
+        if purpose:
+            query = query.where(LeadDB.purpose == purpose.value)
         query = query.offset(skip).limit(limit)
         result = await db.execute(query)
         db_rows = result.scalars().all()
@@ -174,6 +165,8 @@ async def get_leads(
             count_q = count_q.where(LeadDB.status == status)
         if venture:
             count_q = count_q.where(LeadDB.venture == venture)
+        if purpose:
+            count_q = count_q.where(LeadDB.purpose == purpose.value)
         total = (await db.execute(count_q)).scalar_one()
         
         return {
@@ -256,172 +249,81 @@ async def get_lead(lead_id: str, current_user: CurrentUser = Depends(get_current
 
 
 @router.post("/{lead_id}/enrich", response_model=LeadEnvelope)
-async def enrich_lead(
-    lead_id: str,
-    current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
+async def enrich_lead(lead_id: str, current_user: CurrentUser = Depends(get_current_user)):
     """
-    Enrich a specific lead by filling in missing contact details.
+    Enrich one lead for the purpose it was found for.
 
-    Aligned with the new business-type-agnostic discovery flow, this uses AI
-    (with web grounding) to find:
-
-    - The company's website (if discovery missed it)
-    - The company's main phone, email, and address (stored in `additional_data.company_contact`)
-    - Official social media profiles (LinkedIn, Twitter, Facebook, Instagram, YouTube, GitHub)
-    - The right decision makers for THIS type of business (owner, founder, GM,
-      C-suite, plant manager, etc.) with name, title, email, LinkedIn, and phone.
-
-    Gap-filling: only writes contact fields that are currently empty on the
-    lead, so values already produced by discovery are never clobbered.
+    First confirms the company's identity on its own website, correcting the
+    website if needed. If that fails the lead is marked `needs_review` and no
+    contacts are added. Otherwise adds company contacts, people to talk to and
+    findings relevant to the purpose. Manually entered details are kept.
     """
     try:
         lead_uuid = uuid.UUID(lead_id)
-        result = await db.execute(select(LeadDB).where(LeadDB.id == lead_uuid))
-        db_lead = result.scalars().first()
-        _ensure_lead_owner(db_lead, current_user.id)
-
-        lead_schema = LeadService._db_lead_to_schema(db_lead)
-        enriched_lead = await enrichment_agent.enrich_lead(lead_schema)
-
-        LeadService.apply_enrichment_to_db_lead(db_lead, enriched_lead)
-        await db.commit()
-        await db.refresh(db_lead)
-
-        updated_lead = LeadService._db_lead_to_schema(db_lead)
-
-        return {
-            "success": True,
-            "message": InfoMessage.lead_enriched,
-            "data": {
-                "lead": updated_lead,
-                "message": "Lead enriched successfully",
-            },
-        }
-
-    except HTTPException:
-        raise
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    try:
+        lead = await enrich_by_id(lead_uuid, current_user.id)
+    except AIProviderError as e:
+        logger.error(f"Enriching lead {lead_id} failed at the AI provider: {e}")
+        raise HTTPException(status_code=502, detail=ErrorMessage.ai_unavailable)
     except Exception as e:
         logger.error(f"Error enriching lead {lead_id}: {e}")
         raise HTTPException(status_code=500, detail=ErrorMessage.server_error)
+    if lead is None:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    needs_review = lead.verification_status == VerificationStatus.NEEDS_REVIEW
+    message = InfoMessage.lead_needs_review if needs_review else InfoMessage.lead_enriched
+    return {"success": True, "message": message, "data": {"lead": lead}}
 
 
 @router.post("/batch-enrich", response_model=LeadListEnvelope)
 async def batch_enrich_leads(
     lead_ids: List[str],
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Enrich multiple leads in batch (max 10) by filling in missing contact details.
-
-    See `/leads/{id}/enrich` for what gets filled in.
-    """
+    """Enrich up to 10 leads. See `/leads/{id}/enrich` for what is filled in."""
+    if len(lead_ids) > 10:
+        raise HTTPException(status_code=400, detail=ErrorMessage.max_leads_enrich_batch)
     try:
-        if len(lead_ids) > 10:
-            raise HTTPException(status_code=400, detail=ErrorMessage.max_leads_enrich_batch)
+        ids = [uuid.UUID(i) for i in dict.fromkeys(lead_ids)]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid lead id")
 
-        leads: List[Lead] = []
-        for lid in lead_ids:
-            try:
-                lu = uuid.UUID(lid)
-            except Exception:
-                continue
-            result = await db.execute(
-                select(LeadDB).where(LeadDB.id == lu, LeadDB.user_id == current_user.id)
-            )
-            db_lead = result.scalars().first()
-            if db_lead:
-                leads.append(LeadService._db_lead_to_schema(db_lead))
-
-        enriched_leads = await enrichment_agent.batch_enrich_leads(leads)
-
-        updated_leads: List[Lead] = []
-        for enriched in enriched_leads:
-            try:
-                lu = uuid.UUID(str(enriched.id))
-            except Exception:
-                continue
-            result = await db.execute(
-                select(LeadDB).where(LeadDB.id == lu, LeadDB.user_id == current_user.id)
-            )
-            db_lead = result.scalars().first()
-            if not db_lead:
-                continue
-
-            LeadService.apply_enrichment_to_db_lead(db_lead, enriched)
-            updated_leads.append(LeadService._db_lead_to_schema(db_lead))
-
-        await db.commit()
-
-        return {
-            "success": True,
-            "message": InfoMessage.batch_enrichment_complete,
-            "data": {
-                "leads": updated_leads,
-                "total": len(updated_leads),
-                "page": 1,
-                "page_size": len(updated_leads),
-            },
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error in batch enrichment: {e}")
-        raise HTTPException(status_code=500, detail=ErrorMessage.server_error)
+    leads = await enrich_many(ids, current_user.id)
+    return {
+        "success": True,
+        "message": InfoMessage.batch_enrichment_complete,
+        "data": {"leads": leads, "total": len(leads), "page": 1, "page_size": len(leads)},
+    }
 
 
 @router.patch("/{lead_id}", response_model=LeadEnvelope)
-async def patch_lead_contacts(
+async def patch_lead(
     lead_id: str,
-    body: LeadContactUpdate,
+    body: LeadUpdate,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Manually update company contact info and decision makers after enrichment."""
+    """Correct any of a lead's details by hand.
+
+    Corrected contact details, social links, people and website are kept by
+    later enrichment.
+    """
     try:
         lead_uuid = uuid.UUID(lead_id)
         result = await db.execute(select(LeadDB).where(LeadDB.id == lead_uuid))
         db_lead = result.scalars().first()
         _ensure_lead_owner(db_lead, current_user.id)
 
-        if body.email is not None:
-            db_lead.email = body.email or None
-        if body.phone is not None:
-            db_lead.phone = body.phone or None
-        if body.address is not None:
-            db_lead.address = body.address or None
-        if body.city is not None:
-            db_lead.city = body.city or None
-        if body.country is not None:
-            db_lead.country = body.country or None
-        if body.notes is not None:
-            db_lead.notes = body.notes or None
-
-        if body.decision_makers is not None:
-            db_lead.decision_makers = [
-                {
-                    "name": dm.name or None,
-                    "title": dm.title or None,
-                    "email": dm.email or None,
-                    "linkedin_url": dm.linkedin_url or None,
-                    "phone": dm.phone or None,
-                }
-                for dm in body.decision_makers
-                if any([dm.name, dm.title, dm.email, dm.linkedin_url, dm.phone])
-            ]
-
-        has_contacts = bool(
-            db_lead.email
-            or db_lead.phone
-            or (db_lead.decision_makers and len(db_lead.decision_makers) > 0)
-        )
-        if has_contacts:
-            db_lead.enriched_at = db_lead.enriched_at or datetime.utcnow()
-            if db_lead.status in (LeadStatus.DISCOVERED, LeadStatus.ENRICHING):
-                db_lead.status = LeadStatus.ENRICHED
+        # Enrichment saves over the whole lead when it finishes, which would undo this edit.
+        if db_lead.status == LeadStatus.ENRICHING:
+            raise HTTPException(status_code=409, detail=ErrorMessage.lead_enriching)
+        try:
+            LeadService.apply_manual_update(db_lead, body)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
         await db.commit()
         await db.refresh(db_lead)
@@ -434,7 +336,7 @@ async def patch_lead_contacts(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error patching lead contacts {lead_id}: {e}")
+        logger.error(f"Error updating lead {lead_id}: {e}")
         raise HTTPException(status_code=500, detail=ErrorMessage.server_error)
 
 
@@ -477,16 +379,7 @@ async def update_lead(
             db_lead.social_media = lead.enrichment_data.social_media
             db_lead.additional_data = lead.enrichment_data.additional_data
             if lead.enrichment_data.decision_makers is not None:
-                db_lead.decision_makers = [
-                    {
-                        "name": dm.name,
-                        "title": dm.title,
-                        "email": dm.email,
-                        "linkedin_url": str(dm.linkedin_url) if dm.linkedin_url else None,
-                        "phone": dm.phone,
-                    }
-                    for dm in lead.enrichment_data.decision_makers
-                ]
+                db_lead.decision_makers = contacts_to_json(lead.enrichment_data.decision_makers)
                 db_lead.enriched_at = db_lead.enriched_at or datetime.utcnow()
         await db.commit()
         await db.refresh(db_lead)

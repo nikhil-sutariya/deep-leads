@@ -2,8 +2,12 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { api, WS_BASE } from "@/lib/api";
-import { Lead, LeadStatus, ApiEnvelope, LeadListResponse, LeadManualCreate } from "@/lib/types";
+import {
+  Lead, LeadStatus, ApiEnvelope, LeadListResponse, LeadManualCreate, DiscoverRequest, DiscoverySummary,
+  PURPOSE_LABEL, SearchPurpose,
+} from "@/lib/types";
 import StatusBadge from "@/components/StatusBadge";
+import VerificationBadge from "@/components/VerificationBadge";
 import DiscoverModal from "@/components/DiscoverModal";
 import AddLeadModal from "@/components/AddLeadModal";
 
@@ -16,6 +20,8 @@ export default function LeadsPage() {
   const [page, setPage] = useState(1);
   const [statusFilter, setStatusFilter] = useState<LeadStatus | "">("");
   const [ventureFilter, setVentureFilter] = useState("");
+  const [purposeFilter, setPurposeFilter] = useState<SearchPurpose | "">("");
+  const [summary, setSummary] = useState<DiscoverySummary | null>(null);
   const [ventures, setVentures] = useState<{ venture: string; count: number }[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
@@ -27,13 +33,14 @@ export default function LeadsPage() {
   const wsRef = useRef<WebSocket | null>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
 
-  const fetchLeads = useCallback(async (p: number, status: LeadStatus | "", venture: string) => {
-    setLoading(true);
+  const fetchLeads = useCallback(async (p: number, status: LeadStatus | "", venture: string, quiet = false) => {
+    if (!quiet) setLoading(true);
     try {
       const skip = (p - 1) * PAGE_SIZE;
       const params: Record<string, unknown> = { skip, limit: PAGE_SIZE };
       if (status) params.status = status;
       if (venture) params.venture = venture;
+      if (purposeFilter) params.purpose = purposeFilter;
       const res = await api.get<ApiEnvelope<LeadListResponse>>("/leads", { params });
       setLeads(res.data.data.leads);
       setTotal(res.data.data.total);
@@ -42,7 +49,15 @@ export default function LeadsPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [purposeFilter]);
+
+  // Background enrichment updates leads one by one, so refresh while any are in progress.
+  const enrichingCount = leads.filter((l) => l.status === "enriching").length;
+  useEffect(() => {
+    if (enrichingCount === 0) return;
+    const timer = setInterval(() => fetchLeads(page, statusFilter, ventureFilter, true), 5000);
+    return () => clearInterval(timer);
+  }, [enrichingCount, page, statusFilter, ventureFilter, fetchLeads]);
 
   const pageLeadIds = leads.map((l) => l.id).filter((id): id is string => !!id);
   const allPageSelected =
@@ -110,17 +125,15 @@ export default function LeadsPage() {
     };
   }, [fetchLeads, statusFilter, ventureFilter]);
 
-  async function handleDiscover(query: string, maxResults: number, venture?: string) {
+  async function handleDiscover(request: DiscoverRequest) {
     setDiscovering(true);
+    setSummary(null);
     setDiscoverMsg("Searching for leads…");
     try {
-      const res = await api.post<ApiEnvelope<LeadListResponse>>("/leads/discover", {
-        query,
-        max_results: maxResults,
-        venture: venture || undefined,
-      });
+      const res = await api.post<ApiEnvelope<LeadListResponse>>("/leads/discover", request);
       // Server message includes any "(N duplicates skipped)" detail.
       setDiscoverMsg(res.data.message || `Found ${res.data.data.leads.length} leads`);
+      setSummary(res.data.data.search ?? null);
       setShowDiscover(false);
       fetchLeads(1, statusFilter, ventureFilter);
       setPage(1);
@@ -189,6 +202,30 @@ export default function LeadsPage() {
         </div>
       )}
 
+      {summary && (
+        <div className="bg-card border border-border rounded-lg px-4 py-3 text-sm space-y-2">
+          <div className="flex items-start justify-between gap-4">
+            <p className="text-foreground">
+              <span className="text-subtle">{PURPOSE_LABEL[summary.purpose]}: </span>
+              {summary.intent_summary}
+            </p>
+            <button onClick={() => setSummary(null)} aria-label="Dismiss search summary" className="cursor-pointer text-subtle hover:text-foreground">✕</button>
+          </div>
+          {summary.rejected.length > 0 && (
+            <details className="text-xs text-subtle">
+              <summary className="cursor-pointer hover:text-foreground">
+                {summary.rejected.length} {summary.rejected.length === 1 ? "company" : "companies"} filtered out
+              </summary>
+              <ul className="mt-2 space-y-1">
+                {summary.rejected.map((r, i) => (
+                  <li key={i}><span className="text-foreground">{r.name}</span>: {r.reason}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </div>
+      )}
+
       {/* Filters */}
       <div className="flex items-center gap-3 flex-wrap">
         <select
@@ -209,6 +246,17 @@ export default function LeadsPage() {
           <option value="">All ventures</option>
           {ventures.map((v) => (
             <option key={v.venture} value={v.venture}>{v.venture} ({v.count})</option>
+          ))}
+        </select>
+        <select
+          value={purposeFilter}
+          onChange={(e) => { setPurposeFilter(e.target.value as SearchPurpose | ""); setPage(1); }}
+          aria-label="Filter by purpose"
+          className="bg-card border border-border rounded-lg px-3 py-2 text-sm text-foreground focus:outline-none focus:border-indigo-500 transition"
+        >
+          <option value="">All purposes</option>
+          {(Object.keys(PURPOSE_LABEL) as SearchPurpose[]).map((p) => (
+            <option key={p} value={p}>{PURPOSE_LABEL[p]}</option>
           ))}
         </select>
         {selectedIds.size > 0 && (
@@ -255,6 +303,7 @@ export default function LeadsPage() {
                   <th className="text-left px-4 py-3 text-xs font-medium text-subtle uppercase tracking-wide">Industry</th>
                   <th className="text-left px-4 py-3 text-xs font-medium text-subtle uppercase tracking-wide">Location</th>
                   <th className="text-left px-4 py-3 text-xs font-medium text-subtle uppercase tracking-wide">Employees</th>
+                  <th className="text-left px-4 py-3 text-xs font-medium text-subtle uppercase tracking-wide">Fit</th>
                   <th className="text-left px-4 py-3 text-xs font-medium text-subtle uppercase tracking-wide">Status</th>
                   <th className="text-left px-4 py-3 text-xs font-medium text-subtle uppercase tracking-wide">Discovered</th>
                   <th className="px-4 py-3" />
@@ -303,8 +352,12 @@ export default function LeadsPage() {
                     <td className="px-4 py-3 text-muted">
                       {lead.company_info.employee_count ?? "—"}
                     </td>
+                    <td className="px-4 py-3 text-muted">{lead.fit_score ?? "—"}</td>
                     <td className="px-4 py-3">
-                      <StatusBadge status={lead.status} />
+                      <div className="flex flex-col items-start gap-1">
+                        <StatusBadge status={lead.status} />
+                        <VerificationBadge status={lead.verification_status} />
+                      </div>
                     </td>
                     <td className="px-4 py-3 text-subtle text-xs">
                       {new Date(lead.discovered_at).toLocaleDateString()}

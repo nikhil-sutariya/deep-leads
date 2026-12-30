@@ -5,6 +5,7 @@ from app.core.database import AsyncSessionLocal, engine
 from app.models.user import User
 from app.core.security import get_password_hash
 from app.core.config import get_settings
+from app.services.discovery_service import reset_interrupted_enrichments
 from app.services.follow_up_scheduler import start_follow_up_scheduler, stop_follow_up_scheduler
 from app.services.campaign_sender import start_campaign_sender, stop_campaign_sender
 from app.services.reply_scanner import start_reply_scanner, stop_reply_scanner
@@ -63,6 +64,11 @@ async def lifespan(app):
 
     except Exception as e:
         logger.warning(f"Could not seed default user: {e}")
+
+    try:
+        await reset_interrupted_enrichments()
+    except Exception as e:
+        logger.warning(f"Could not reset interrupted enrichments: {e}")
 
     start_follow_up_scheduler()
     start_campaign_sender()

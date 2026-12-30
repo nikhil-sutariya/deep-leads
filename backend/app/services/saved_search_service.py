@@ -7,20 +7,16 @@ cadence (daily/weekly). Mirrors the asyncio scheduler pattern used elsewhere.
 """
 import asyncio
 from datetime import datetime, timedelta
-from typing import Optional
 
 from loguru import logger
 from sqlalchemy import select
 
-from app.agents.lead_discovery_agent import LeadDiscoveryAgent
-from app.agents.prompt_builder_agent import PromptBuilderAgent
 from app.core.database import AsyncSessionLocal
 from app.models.lead import SavedSearchDB
 from app.models.user import Notification
-from app.services.lead_service import LeadService
+from app.schemas.research import SearchPurpose
+from app.services.discovery_service import run_discovery
 
-_prompt_builder: Optional[PromptBuilderAgent] = None
-_discovery: Optional[LeadDiscoveryAgent] = None
 _scheduler_task: asyncio.Task | None = None
 
 CADENCE_INTERVALS = {
@@ -29,36 +25,19 @@ CADENCE_INTERVALS = {
 }
 
 
-def _agents():
-    global _prompt_builder, _discovery
-    if _prompt_builder is None:
-        _prompt_builder = PromptBuilderAgent()
-    if _discovery is None:
-        _discovery = LeadDiscoveryAgent()
-    return _prompt_builder, _discovery
-
-
 async def run_saved_search(db, saved: SavedSearchDB) -> int:
     """Run one saved search now: discover → dedupe → save new. Returns new count."""
-    prompt_builder, discovery = _agents()
     logger.info(f"Running saved search '{saved.name}' for user {saved.user_id}")
 
-    built = await asyncio.to_thread(
-        prompt_builder.build_discovery_prompt, saved.query, saved.max_results
-    )
-    discovered = await asyncio.to_thread(
-        discovery.discover_from_prompt, built, saved.max_results
-    )
-
-    new_leads, skipped = await LeadService.filter_new_leads(db, saved.user_id, discovered)
-    db_leads = await LeadService.bulk_create_leads(
+    run = await run_discovery(
         db,
-        new_leads,
-        user_id=saved.user_id,
-        source_query=saved.query,
+        saved.user_id,
+        saved.query,
+        saved.max_results,
         venture=saved.venture,
+        purpose=SearchPurpose(saved.purpose) if saved.purpose else None,
     )
-    new_count = len(db_leads)
+    new_count, skipped = len(run.leads), run.summary.duplicates_skipped
 
     saved.last_run_at = datetime.utcnow()
     saved.last_run_new_count = new_count

@@ -2,6 +2,15 @@
 Prompts for email campaign generation
 """
 
+_PURPOSE_NOTES = {
+    "job_search": (
+        "The sender is a job seeker writing to a possible employer. Write as an individual about their "
+        "own experience and interest in the company. Do not pitch a product or service."
+    ),
+    "partnership": "The sender proposes a partnership. Focus on mutual benefit, not on selling.",
+}
+
+
 def get_email_generation_prompt(
     lead_data: dict,
     campaign_goal: str,
@@ -19,7 +28,12 @@ Body template: {email_template.get('body', '')}
 Substitute placeholders like {{company_name}}, {{contact_name}}, {{industry}} with real values from LEAD INFORMATION.
 """
 
+    purpose_note = _PURPOSE_NOTES.get(lead_data.get("purpose") or "", "")
+    if lead_data.get("sender_context"):
+        purpose_note += f"\nAbout the sender: {lead_data['sender_context']}"
+
     return f"""Write a highly personalized cold outreach email based on this lead.
+{purpose_note}
 {template_section}
 
 The lead may be any type of business (startup, restaurant, manufacturer, retailer,

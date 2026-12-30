@@ -202,7 +202,9 @@ class EmailCampaignAgent:
 
         primary_contact = None
         if lead.enrichment_data and lead.enrichment_data.decision_makers:
-            primary_contact = lead.enrichment_data.decision_makers[0]
+            contacts = lead.enrichment_data.decision_makers
+            # Same choice as resolve_recipient(), so we greet the person we write to.
+            primary_contact = next((c for c in contacts if c.email), contacts[0])
 
         funding_stage = lead.company_info.funding_stage
         if funding_stage is not None and hasattr(funding_stage, "value"):
@@ -218,6 +220,8 @@ class EmailCampaignAgent:
             'tech_stack': lead.company_info.tech_stack or [],
             'contact_name': primary_contact.name if primary_contact else 'there',
             'contact_title': primary_contact.title if primary_contact else None,
+            'purpose': lead.purpose.value if lead.purpose else None,
+            'sender_context': lead.search_brief.user_context if lead.search_brief else None,
         }
     
     async def _call_gemini_async(self, prompt: str) -> str:
@@ -445,7 +449,8 @@ class EmailCampaignAgent:
         contact_name = "there"
         
         if lead.enrichment_data and lead.enrichment_data.decision_makers:
-            contact_name = lead.enrichment_data.decision_makers[0].name or "there"
+            contacts = lead.enrichment_data.decision_makers
+            contact_name = next((c for c in contacts if c.email), contacts[0]).name or "there"
         
         return {
             'subject': f"Quick question about {company_name}'s automation",

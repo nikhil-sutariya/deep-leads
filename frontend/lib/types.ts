@@ -8,6 +8,17 @@ export type LeadStatus =
   | "converted"
   | "disqualified";
 
+export type SearchPurpose = "job_search" | "sales" | "partnership" | "other";
+
+export const PURPOSE_LABEL: Record<SearchPurpose, string> = {
+  job_search: "Find a job",
+  sales: "Find customers",
+  partnership: "Find partners",
+  other: "Other",
+};
+
+export type VerificationStatus = "verified" | "unverified" | "needs_review";
+
 export type FundingStage =
   | "Pre-Seed"
   | "Seed"
@@ -42,21 +53,77 @@ export interface ContactInfo {
   email?: string;
   linkedin_url?: string;
   phone?: string;
+  confidence?: "confirmed" | "unconfirmed" | "manual";
+  relevance?: string;
+  source_url?: string;
+}
+
+export interface LeadAdditionalData {
+  manual_fields?: string[];
+  verification?: {
+    reason: string;
+    previous_website?: string | null;
+    what_they_do?: string | null;
+    fit_reason?: string | null;
+  };
+  previous_details?: {
+    email?: string;
+    phone?: string;
+    address?: string;
+    social_media?: Record<string, string>;
+    decision_makers?: ContactInfo[];
+  };
+  insights?: {
+    summary: string;
+    findings: { label: string; detail: string; source_url?: string | null }[];
+    open_roles: { title: string; location?: string | null; url?: string | null }[];
+    suggested_approach: string;
+    careers_url?: string | null;
+  };
+}
+
+export interface DiscoverySummary {
+  purpose: SearchPurpose;
+  intent_summary: string;
+  duplicates_skipped: number;
+  rejected: { name: string; reason: string }[];
+}
+
+export interface DiscoverRequest {
+  query: string;
+  max_results: number;
+  venture?: string;
+  purpose?: SearchPurpose;
+  auto_enrich: boolean;
 }
 
 export interface LeadEnrichmentData {
   decision_makers?: ContactInfo[];
   social_media?: Record<string, string>;
-  additional_data?: Record<string, unknown>;
+  additional_data?: LeadAdditionalData;
 }
 
-export interface LeadContactUpdate {
-  email?: string;
-  phone?: string;
-  address?: string;
-  city?: string;
-  country?: string;
-  notes?: string;
+/** Only the fields to change. null clears a field. */
+export interface LeadUpdate {
+  company_name?: string;
+  website?: string | null;
+  website_confirmed?: boolean;
+  description?: string | null;
+  industry?: string | null;
+  employee_count?: number | null;
+  founded_year?: number | null;
+  funding_stage?: string | null;
+  funding_amount_millions?: number | null;
+  tech_stack?: string[];
+  email?: string | null;
+  phone?: string | null;
+  address?: string | null;
+  location?: string | null;
+  city?: string | null;
+  country?: string | null;
+  venture?: string | null;
+  notes?: string | null;
+  social_media?: Record<string, string | null>;
   decision_makers?: ContactInfo[];
 }
 
@@ -93,6 +160,9 @@ export interface Lead {
   notes?: string;
   venture?: string;
   source_query?: string;
+  purpose?: SearchPurpose;
+  fit_score?: number;
+  verification_status?: VerificationStatus;
 }
 
 export type CampaignStatus =
@@ -209,6 +279,7 @@ export interface LeadListResponse {
   total: number;
   page: number;
   page_size: number;
+  search?: DiscoverySummary;
 }
 
 export interface ApiEnvelope<T> {
@@ -225,6 +296,7 @@ export interface SavedSearch {
   venture?: string;
   cadence: "off" | "daily" | "weekly";
   enabled: boolean;
+  purpose?: SearchPurpose | null;
   last_run_at?: string;
   last_run_new_count: number;
   total_found: number;
@@ -238,6 +310,7 @@ export interface SavedSearchPayload {
   venture?: string;
   cadence?: "off" | "daily" | "weekly";
   enabled?: boolean;
+  purpose?: SearchPurpose | null;
 }
 
 export interface Analytics {

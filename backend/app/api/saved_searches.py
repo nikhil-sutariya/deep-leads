@@ -9,8 +9,10 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.ai_client import AIProviderError
 from app.api.deps.auth_deps import get_current_user
 from app.core.database import get_db
+from app.messages.leads import ErrorMessage
 from app.models.lead import SavedSearchDB
 from app.schemas.lead import SavedSearch, SavedSearchCreate, SavedSearchUpdate
 from app.schemas.user import CurrentUser
@@ -58,6 +60,7 @@ async def create_saved_search(
         venture=payload.venture,
         cadence=payload.cadence if payload.cadence in ("off", "daily", "weekly") else "off",
         enabled=1 if payload.enabled else 0,
+        purpose=payload.purpose.value if payload.purpose else None,
     )
     db.add(row)
     await db.commit()
@@ -85,6 +88,8 @@ async def update_saved_search(
         row.cadence = payload.cadence
     if payload.enabled is not None:
         row.enabled = 1 if payload.enabled else 0
+    if "purpose" in payload.model_fields_set:  # null means "detect from the query"
+        row.purpose = payload.purpose.value if payload.purpose else None
     await db.commit()
     await db.refresh(row)
     return row
@@ -112,6 +117,9 @@ async def run_now(
     row = await _get_owned(db, uuid.UUID(search_id), current_user.id)
     try:
         new_count = await run_saved_search(db, row)
+    except AIProviderError as e:
+        logger.error(f"Manual saved-search run failed at the AI provider: {e}")
+        raise HTTPException(status_code=502, detail=ErrorMessage.ai_unavailable)
     except Exception as e:
         logger.error(f"Manual saved-search run failed: {e}")
         raise HTTPException(status_code=500, detail="Search run failed")
